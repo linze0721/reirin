@@ -1,0 +1,30 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/reirin-protocol",
+    "crates/reirin-client",
+    "crates/reirin-platform",
+    "crates/reirin-desktop",
+]
+default-members = [
+    "crates/reirin-protocol",
+    "crates/reirin-client",
+    "crates/reirin-platform",
+    "crates/reirin-desktop",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+libc = "0.2"
+reirin-protocol = { path = "crates/reirin-protocol" }
+reirin-client = { path = "crates/reirin-client" }
+reirin-platform = { path = "crates/reirin-platform" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "781e2b6d87cd5f32d6f4365956fad4baaf24ee50", features = ["native-file-dialog"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "781e2b6d87cd5f32d6f4365956fad4baaf24ee50", features = ["markdown", "mermaid"] }

@@ -1,0 +1,225 @@
+name: Check
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
+  workflow_dispatch:
+
+# Main and manual runs use unique groups, so neither running nor pending deploys
+# can be superseded. PRs and other branches share a group only within their event.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref != 'refs/heads/main')) && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref != 'refs/heads/main') }}
+
+jobs:
+  check:
+    if: >-
+      ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+          (github.event_name == 'pull_request' &&
+           (github.event.action == 'opened' || github.event.action == 'synchronize' || github.event.action == 'reopened')) ||
+          (github.event_name == 'workflow_dispatch' && github.repository == 'somnus/reirin-zig' && github.ref == 'refs/heads/main') }}
+    runs-on: macos-arm64
+    steps:
+      - name: Check out the event commit
+        env:
+          GITEA_TOKEN: ${{ github.token }}
+          GITEA_SERVER_URL: ${{ github.server_url }}
+          GITEA_REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_SHA: ${{ github.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PR_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -eu
+          sha=$EVENT_SHA
+          if [ "$EVENT_NAME" = pull_request ]; then sha=$PR_SHA; fi
+          checkout_script=$(mktemp "$RUNNER_TEMP/reirin-checkout.XXXXXX")
+          trap 'rm -f "$checkout_script"' EXIT
+          # Bootstrap the shared checkout script from the same immutable commit.
+          attempt=1
+          while true; do
+            if curl --fail --silent --show-error --connect-timeout 15 --max-time 60 --user-agent 'Mozilla/5.0' \
+              --header "Authorization: token $GITEA_TOKEN" \
+              --output "$checkout_script" \
+              "${GITEA_SERVER_URL%/}/api/v1/repos/$GITEA_REPOSITORY/raw/scripts/ci/checkout.sh?ref=$sha"; then
+              break
+            fi
+            if [ "$attempt" -ge 5 ]; then exit 1; fi
+            attempt=$((attempt + 1))
+            sleep 2
+          done
+          bash "$checkout_script"
+      - name: Check Zig formatting and public surface
+        run: |
+          cd "$CI_CHECKOUT"
+          zig fmt --check src/
+          scripts/check-public-surface.sh
+      - name: Build native client and computer helper
+        run: |
+          cd "$CI_CHECKOUT"
+          zig build
+          test -x zig-out/bin/reirin-computer
+          ./zig-out/bin/reirin-computer --version
+      - name: Verify protocol fixtures are up to date
+        run: |
+          set -eu
+          cd "$CI_CHECKOUT"
+          zig build protocol-fixtures
+          git diff --exit-code desktop/fixtures/protocol/
+          test -z "$(git status --porcelain desktop/fixtures/protocol/)"
+      - name: Run unit tests for the event tier
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -eu
+          cd "$CI_CHECKOUT"
+          report_dir=$(mktemp -d "$RUNNER_TEMP/reirin-tests.XXXXXX")
+          export REIRIN_TEST_REPORT="$report_dir/tests"
+          printf 'REIRIN_TEST_REPORT=%s\n' "$REIRIN_TEST_REPORT" >> "$GITHUB_ENV"
+          # A hung test fails by name instead of holding the runner. ReleaseSafe
+          # runs in the nightly workflow; push gates stay on Debug for speed.
+          # Also cap jobs across roots so the shared 10-core host has headroom.
+          if [ "$EVENT_NAME" = pull_request ]; then
+            zig build test-fast -Dtest-shards=6 -j6 --test-timeout 2m
+          else
+            zig build test -Dtest-shards=6 -j6 --test-timeout 5m
+          fi
+      - name: Run deterministic E2E subset
+        run: |
+          cd "$CI_CHECKOUT/tests/e2e"
+          bun install --frozen-lockfile
+          bun test --max-concurrency 1 ./configured-providers.test.ts ./web-fetch-permission-progress.test.ts ./web-search-permission-progress.test.ts ./daemon.test.ts ./tmux-helpers.test.ts ./tui-startup.test.ts
+      - name: Check Rust desktop workspace
+        run: |
+          set -eu
+          export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
+          if ! command -v cargo >/dev/null 2>&1; then
+            echo "cargo not installed on this runner; skipping Rust desktop checks" >&2
+            exit 0
+          fi
+          cd "$CI_CHECKOUT"
+          export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/ci/cargo-target}"
+          mkdir -p "$CARGO_TARGET_DIR"
+          cargo fmt --manifest-path desktop/Cargo.toml --all -- --check
+          cargo clippy --manifest-path desktop/Cargo.toml --workspace --all-targets -- -D warnings
+          cargo test --manifest-path desktop/Cargo.toml --workspace
+      - name: Print the 20 slowest unit tests
+        if: always()
+        run: |
+          bun --eval '
+            import { basename, dirname } from "node:path";
+            const prefix = process.env.REIRIN_TEST_REPORT;
+            const tests = [];
+            if (prefix) {
+              // Each root and shard writes its own PID-suffixed report.
+              const reports = new Bun.Glob(`${basename(prefix)}.*.json`);
+              for await (const path of reports.scan({ cwd: dirname(prefix), absolute: true })) {
+                const report = await Bun.file(path).json();
+                tests.push(...report.tests);
+              }
+            }
+            if (tests.length === 0) {
+              console.log("No unit-test report was produced.");
+            } else {
+              console.log("20 slowest unit tests:");
+              tests.sort((a, b) => b.ns - a.ns);
+              for (const test of tests.slice(0, 20)) {
+                console.log(`${(test.ns / 1e6).toFixed(3).padStart(10)} ms [${test.status}] ${test.name}`);
+              }
+            }
+          '
+      - name: Remove checkout
+        if: always()
+        run: rm -rf "$CI_CHECKOUT"
+
+  lint:
+    runs-on: macos-arm64
+    steps:
+      - name: Check out the event commit
+        env:
+          GITEA_TOKEN: ${{ github.token }}
+          GITEA_SERVER_URL: ${{ github.server_url }}
+          GITEA_REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_SHA: ${{ github.sha }}
+          PR_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_DELETED: ${{ github.event.deleted }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -eu
+          sha=$EVENT_SHA
+          if [ "$EVENT_NAME" = pull_request ]; then sha=$PR_SHA; fi
+          if [ "$PUSH_DELETED" = true ]; then sha=refs/heads/main; fi
+          checkout_script=$(mktemp "$RUNNER_TEMP/reirin-checkout.XXXXXX")
+          trap 'rm -f "$checkout_script"' EXIT
+          # Bootstrap the shared checkout script from the same immutable commit.
+          attempt=1
+          while true; do
+            if curl --fail --silent --show-error --connect-timeout 15 --max-time 60 --user-agent 'Mozilla/5.0' \
+              --header "Authorization: token $GITEA_TOKEN" \
+              --output "$checkout_script" \
+              "${GITEA_SERVER_URL%/}/api/v1/repos/$GITEA_REPOSITORY/raw/scripts/ci/checkout.sh?ref=$sha"; then
+              break
+            fi
+            if [ "$attempt" -ge 5 ]; then exit 1; fi
+            attempt=$((attempt + 1))
+            sleep 2
+          done
+          bash "$checkout_script"
+      - name: Check new commits and PR classification
+        if: ${{ github.event_name != 'workflow_dispatch' }}
+        env:
+          GITEA_TOKEN: ${{ github.token }}
+          GITEA_SERVER_URL: ${{ github.server_url }}
+          GITEA_REPOSITORY: ${{ github.repository }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+        run: |
+          cd "$CI_CHECKOUT"
+          bun scripts/ci/format.ts event
+      - name: Cross-build client and computer helper release targets
+        if: >-
+          ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+              (github.event_name == 'pull_request' &&
+               (github.event.action == 'opened' || github.event.action == 'synchronize' || github.event.action == 'reopened')) ||
+              (github.event_name == 'workflow_dispatch' && github.repository == 'somnus/reirin-zig' && github.ref == 'refs/heads/main') }}
+        run: |
+          set -eu
+          cd "$CI_CHECKOUT"
+          for target in x86_64-linux-gnu aarch64-linux-gnu x86_64-windows-gnu; do
+            prefix="$CI_CHECKOUT/zig-out/cross/$target"
+            zig build -Dtarget="$target" --prefix "$prefix"
+            suffix=
+            case "$target" in *windows*) suffix=.exe ;; esac
+            test -s "$prefix/bin/reirin$suffix"
+            test -s "$prefix/bin/reirin-computer$suffix"
+          done
+      - name: Typecheck E2E and eval harnesses
+        if: >-
+          ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+              (github.event_name == 'pull_request' &&
+               (github.event.action == 'opened' || github.event.action == 'synchronize' || github.event.action == 'reopened')) ||
+              (github.event_name == 'workflow_dispatch' && github.repository == 'somnus/reirin-zig' && github.ref == 'refs/heads/main') }}
+        run: |
+          cd "$CI_CHECKOUT/tests/e2e"
+          bun install --frozen-lockfile
+          bun run tsc --noEmit --project tsconfig.json
+          cd ../evals
+          bun install --frozen-lockfile
+          bun run tsc --noEmit --project tsconfig.json
+      - name: Check CI policy and packaging tests
+        if: >-
+          ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+              (github.event_name == 'pull_request' &&
+               (github.event.action == 'opened' || github.event.action == 'synchronize' || github.event.action == 'reopened')) ||
+              (github.event_name == 'workflow_dispatch' && github.repository == 'somnus/reirin-zig' && github.ref == 'refs/heads/main') }}
+        run: |
+          cd "$CI_CHECKOUT"
+          bun scripts/ci/test-policy.ts
+          bun test scripts/ci/
+          python3 -m unittest scripts.tests.test_release_archive scripts.tests.test_install
+      - name: Remove checkout
+        if: always()
+        run: rm -rf "$CI_CHECKOUT"

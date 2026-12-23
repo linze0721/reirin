@@ -1,0 +1,123 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  zig:
+    name: Zig
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+      - uses: oven-sh/setup-bun@v2
+      - name: Check formatting and public surface
+        run: |
+          zig fmt --check src/ build.zig
+          scripts/check-public-surface.sh
+          bun scripts/ci/test-policy.ts
+      - name: Build native binaries
+        run: |
+          zig build
+          ./zig-out/bin/reirin --version
+          ./zig-out/bin/reirin-computer --version
+      - name: Verify protocol fixtures are up to date
+        run: |
+          zig build protocol-fixtures
+          git diff --exit-code desktop/fixtures/protocol/
+          test -z "$(git status --porcelain desktop/fixtures/protocol/)"
+      - name: Run Zig fast unit tests
+        env:
+          REIRIN_TEST_SLOW_MS: "500"
+        run: zig build test-fast -Dtest-shards=4 -j4 --test-timeout 2m
+
+  cross-build:
+    name: Cross-build targets
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+      - name: Cross-compile release targets
+        run: |
+          set -eu
+          for target in x86_64-linux-gnu aarch64-linux-gnu aarch64-macos-none x86_64-windows-gnu; do
+            prefix="zig-out/cross/$target"
+            zig build -Dtarget="$target" --prefix "$prefix"
+            suffix=
+            case "$target" in *windows*) suffix=.exe ;; esac
+            test -s "$prefix/bin/reirin$suffix"
+            test -s "$prefix/bin/reirin-computer$suffix"
+          done
+
+  e2e-and-scripts:
+    name: E2E & scripts
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+      - uses: oven-sh/setup-bun@v2
+      - name: Install tmux
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tmux
+      - name: Build native binaries
+        run: zig build
+      - name: Run CI script and packaging tests
+        run: |
+          bun test scripts/ci/
+          python3 -m unittest scripts.tests.test_release_archive scripts.tests.test_install
+      - name: Typecheck E2E and eval harnesses
+        run: |
+          (cd tests/e2e && bun install --frozen-lockfile && bun run tsc --noEmit --project tsconfig.json)
+          (cd tests/evals && bun install --frozen-lockfile && bun run tsc --noEmit --project tsconfig.json)
+      - name: Run deterministic E2E subset
+        run: |
+          cd tests/e2e
+          bun test --max-concurrency 1 \
+            ./configured-providers.test.ts \
+            ./web-fetch-permission-progress.test.ts \
+            ./web-search-permission-progress.test.ts \
+            ./daemon.test.ts \
+            ./tmux-helpers.test.ts \
+            ./tui-startup.test.ts
+
+  desktop:
+    name: Desktop
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+      - name: Install Linux desktop build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libdbus-1-dev fonts-noto-cjk
+      - name: Format, clippy, and workspace tests
+        run: |
+          cargo fmt --manifest-path desktop/Cargo.toml --all -- --check
+          cargo clippy --manifest-path desktop/Cargo.toml --workspace --all-targets -- -D warnings
+          cargo test --manifest-path desktop/Cargo.toml --workspace

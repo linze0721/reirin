@@ -1,0 +1,23 @@
+/// Exact directory basenames skipped by default during workspace discovery fallbacks.
+pub const ignored_directory_names: []const []const u8 = &.{
+    ".git",
+    ".zig-cache",
+    "zig-out",
+    "node_modules",
+    ".next",
+    "dist",
+    "build",
+    "coverage",
+    ".cache",
+    ".vite",
+    ".turbo",
+    ".venv",
+    "venv",
+    "__pycache__",
+    "target",
+    "vendor",
+    ".gradle",
+    ".idea",
+    ".pytest_cache",
+    ".mypy_cache",
+};

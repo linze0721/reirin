@@ -1,0 +1,4448 @@
+const std = @import("std");
+const builtin = @import("builtin");
+const test_tier = @import("test_tier");
+const telemetry = @import("../telemetry/telemetry.zig");
+const command_contract = @import("command_contract.zig");
+const command_environment = @import("command_environment.zig");
+const process_tree = @import("process_tree.zig");
+const io_mod = @import("../shared/io.zig");
+const workspace_coordination = @import("../workspace/workspace_coordination.zig");
+const mem_utils = @import("../shared/mem_utils.zig");
+const self_exe = @import("../shared/self_exe.zig");
+const config_runtime = @import("../config/config_runtime.zig");
+const test_config = @import("../config/test_config.zig");
+const session_child_store = @import("../session/session_child_store.zig");
+const artifact_digest = @import("../session/artifact_digest.zig");
+const text_utils = @import("../shared/text_utils.zig");
+const types = @import("../shared/types.zig");
+const shell_resolver = @import("../terminal/shell_resolver.zig");
+const darwin_process_spawn = @import("../shared/darwin_process_spawn.zig");
+const test_env = @import("../shared/test_env.zig");
+
+const Allocator = std.mem.Allocator;
+pub const CommandOutputStream = command_contract.CommandOutputStream;
+pub const CommandOutputCallback = command_contract.CommandOutputCallback;
+pub const CommandExecutionResult = command_contract.RunCommandResult;
+
+/// Foreground command execution configuration. Borrowed slices and callbacks
+/// must remain valid for the duration of executeCommand.
+pub const Config = struct {
+    telemetry_ctx: telemetry.Context = .{},
+    /// Native workspace whose writers this execution belongs to; cwd may differ.
+    workspace_root: ?[]const u8 = null,
+    /// Complete command environment, borrowed for the call. Defaults to the
+    /// bound session map, or the installed process startup environment.
+    environ_map: ?*const std.process.Environ.Map = null,
+    max_command_output_bytes: usize,
+    cancel_flag: ?*std.atomic.Value(bool) = null,
+    force_cancel_flag: ?*std.atomic.Value(bool) = null,
+    output_chunk_lifecycle_id: ?types.ToolLifecycleId = null,
+    output_chunk_ctx: ?*anyopaque = null,
+    on_output_chunk: ?CommandOutputCallback = null,
+    accepted_output_chunk_ctx: ?*anyopaque = null,
+    on_accepted_output_chunk: ?CommandOutputCallback = null,
+    callback_projection: CallbackProjection = .model_safe,
+    timeout_ms: ?usize = null,
+    timeout_started_ms: ?i64 = null,
+    command_artifact_capability: ?*session_child_store.SessionChildCapability = null,
+    command_artifact_dir: ?[]const u8 = null,
+};
+
+pub const CallbackProjection = enum {
+    model_safe,
+    raw,
+};
+
+const command_artifact_file_prefix = "reirin-command-";
+const command_artifact_fallback_dir_name = "reirin-command-output";
+const command_artifact_log_suffix = ".log";
+const command_artifact_stdout_suffix = ".stdout.log";
+const command_artifact_stderr_suffix = ".stderr.log";
+const pending_output_flush_bytes: usize = 4096;
+/// Idle wait between stop checks while capturing output. Reads return as soon
+/// as output arrives, so this bounds only how long a silent command takes to
+/// observe a cancel or force-kill request.
+const capture_stop_poll_ms: i64 = 20;
+pub const termination_settle_timeout_ms: i64 = 5_000;
+const supports_foreground_session = builtin.link_libc and
+    std.process.can_spawn and
+    std.process.can_replace and
+    builtin.os.tag != .windows and
+    builtin.os.tag != .wasi;
+const foreground_session_token = "__reirin_foreground_session__";
+const foreground_session_ready_byte: u8 = 0x1e;
+const foreground_session_release_byte: u8 = 0x06;
+const foreground_session_setup_timeout_ms: i64 = 5000;
+const foreground_target_termination_grace_ms: i64 = 700;
+const foreground_target_cleanup_wait_ms: i64 = 250;
+const foreground_supervisor_handoff_ms: i64 = 200;
+const foreground_session_replace_failure_exit_code: u8 = 125;
+const foreground_session_failure_nonce_bytes: usize = 16;
+const foreground_session_failure_nonce_hex_bytes: usize = foreground_session_failure_nonce_bytes * 2;
+const foreground_session_script_length_bytes = @sizeOf(u64);
+const foreground_session_release_index = foreground_session_failure_nonce_hex_bytes;
+const foreground_session_script_length_index = foreground_session_release_index + 1;
+const foreground_session_control_bytes = foreground_session_script_length_index +
+    foreground_session_script_length_bytes;
+const foreground_session_replace_failure_prefix = "\x00REIRIN_FOREGROUND_EXEC_FAILED:";
+const foreground_session_replace_failure_marker_bytes =
+    foreground_session_replace_failure_prefix.len +
+    foreground_session_failure_nonce_hex_bytes + 1;
+const foreground_session_force_signal = std.posix.SIG.USR1;
+const ForegroundSessionTerminationRequest = enum(std.c.sig_atomic_t) {
+    none,
+    graceful,
+    force,
+};
+var foreground_session_termination_request: std.c.sig_atomic_t =
+    @intFromEnum(ForegroundSessionTerminationRequest.none);
+const foreground_session_replace_error_name_bytes = blk: {
+    var max_len: usize = 0;
+    for (std.meta.fields(std.process.ReplaceError)) |field| {
+        max_len = @max(max_len, field.name.len);
+    }
+    break :blk max_len;
+};
+const script_from_stdin_launcher =
+    "script=$(command cat; command printf .)\n" ++
+    "script=${script%.}\n" ++
+    "eval \"$script\" </dev/null";
+
+pub fn isForegroundSessionInvocation(args: []const [:0]const u8) bool {
+    if (comptime !supports_foreground_session) return false;
+    return args.len > 0 and std.mem.eql(u8, args[0], foreground_session_token);
+}
+
+fn readForegroundSessionInputExact(buffer: []u8) !void {
+    const zio = io_mod.getIo();
+    var offset: usize = 0;
+    while (offset < buffer.len) {
+        const read_len = std.Io.File.stdin().readStreaming(
+            zio,
+            &.{buffer[offset..]},
+        ) catch |err| switch (err) {
+            error.EndOfStream => return error.InvalidForegroundSessionRelease,
+            else => |read_err| return read_err,
+        };
+        if (read_len == 0) return error.InvalidForegroundSessionRelease;
+        offset += read_len;
+    }
+}
+
+pub fn runForegroundSessionBootstrap(args: []const [:0]const u8) !void {
+    if (comptime !supports_foreground_session) {
+        return error.OperationUnsupported;
+    }
+    if (!isForegroundSessionInvocation(args) or args.len < 4) {
+        return error.InvalidForegroundSessionInvocation;
+    }
+    // Owned by the supervisor, not the client/turn which may already have
+    // exited. Hold until the existing process-tree termination barrier settles.
+    var writer_lease = try workspace_coordination.acquire_writer(std.heap.page_allocator, args[2]);
+    defer writer_lease.release();
+    const deadline_ms = if (std.mem.eql(u8, args[1], "none"))
+        null
+    else
+        std.fmt.parseInt(i64, args[1], 10) catch
+            return error.InvalidForegroundSessionInvocation;
+    if (std.c.setsid() == -1) return error.ForegroundSessionSetupFailed;
+
+    const zio = io_mod.getIo();
+    try std.Io.File.stderr().writeStreamingAll(
+        zio,
+        &.{foreground_session_ready_byte},
+    );
+
+    var control: [foreground_session_control_bytes]u8 = undefined;
+    try readForegroundSessionInputExact(&control);
+    const failure_nonce = control[0..foreground_session_failure_nonce_hex_bytes];
+    if (control[foreground_session_release_index] != foreground_session_release_byte) {
+        return error.InvalidForegroundSessionRelease;
+    }
+    const script_len = std.math.cast(usize, std.mem.readInt(
+        u64,
+        control[foreground_session_script_length_index..][0..foreground_session_script_length_bytes],
+        .little,
+    )) orelse {
+        writeForegroundSessionReplaceFailure(
+            failure_nonce,
+            error.InvalidForegroundSessionScriptLength,
+        );
+        std.process.exit(foreground_session_replace_failure_exit_code);
+    };
+    const script = std.heap.page_allocator.alloc(u8, script_len) catch |err| {
+        writeForegroundSessionReplaceFailure(failure_nonce, err);
+        std.process.exit(foreground_session_replace_failure_exit_code);
+    };
+    defer std.heap.page_allocator.free(script);
+    readForegroundSessionInputExact(script) catch |err| {
+        writeForegroundSessionReplaceFailure(failure_nonce, err);
+        std.process.exit(foreground_session_replace_failure_exit_code);
+    };
+
+    @as(*volatile std.c.sig_atomic_t, &foreground_session_termination_request).* =
+        @intFromEnum(ForegroundSessionTerminationRequest.none);
+    const supervisor_action: std.posix.Sigaction = .{
+        .handler = .{ .handler = recordForegroundSessionTermination },
+        .mask = foregroundSupervisorSignalMask(),
+        .flags = 0,
+    };
+    std.posix.sigaction(std.posix.SIG.TERM, &supervisor_action, null);
+    std.posix.sigaction(foreground_session_force_signal, &supervisor_action, null);
+    if (comptime builtin.os.tag == .linux) {
+        _ = try std.posix.prctl(.SET_CHILD_SUBREAPER, .{@as(usize, 1)});
+    }
+    var process_witness: ?process_tree.DarwinProcessWitness =
+        if (comptime builtin.os.tag == .macos)
+            try .init()
+        else
+            null;
+    defer if (process_witness) |*witness| witness.deinit();
+    const spawn_options: std.process.SpawnOptions = .{
+        .argv = args[3..],
+        .stdin = .pipe,
+        .stdout = .inherit,
+        .stderr = .inherit,
+        .start_suspended = builtin.os.tag == .macos,
+    };
+    var target = (if (comptime builtin.os.tag == .macos)
+        darwin_process_spawn.spawn_inheriting_fd(
+            zio,
+            spawn_options,
+            process_witness.?.childFd(),
+        )
+    else
+        std.process.spawn(zio, spawn_options)) catch |err| {
+        writeForegroundSessionReplaceFailure(failure_nonce, err);
+        std.process.exit(foreground_session_replace_failure_exit_code);
+    };
+    if (process_witness) |*witness| witness.closeChildCopy();
+    var target_input = target.stdin orelse {
+        target.kill(zio);
+        writeForegroundSessionReplaceFailure(
+            failure_nonce,
+            error.ForegroundTargetInputMissing,
+        );
+        std.process.exit(foreground_session_replace_failure_exit_code);
+    };
+    target.stdin = null;
+    target_input.writeStreamingAll(zio, script) catch |err| {
+        target_input.close(zio);
+        target.kill(zio);
+        writeForegroundSessionReplaceFailure(failure_nonce, err);
+        std.process.exit(foreground_session_replace_failure_exit_code);
+    };
+    target_input.close(zio);
+    const term = waitForForegroundTarget(
+        &target,
+        if (process_witness) |*witness| witness else null,
+        deadline_ms,
+    ) catch |err| {
+        target.kill(zio);
+        writeForegroundSessionReplaceFailure(failure_nonce, err);
+        std.process.exit(foreground_session_replace_failure_exit_code);
+    };
+    exitForegroundSessionSupervisor(term);
+}
+
+fn recordForegroundSessionTermination(signal: std.posix.SIG) callconv(.c) void {
+    const request = @as(*volatile std.c.sig_atomic_t, &foreground_session_termination_request);
+    request.* = @intFromEnum(mergeForegroundSessionTerminationRequest(
+        @enumFromInt(request.*),
+        signal,
+    ));
+}
+
+fn foregroundSupervisorSignalMask() std.posix.sigset_t {
+    var mask = std.posix.sigemptyset();
+    std.posix.sigaddset(&mask, std.posix.SIG.TERM);
+    std.posix.sigaddset(&mask, foreground_session_force_signal);
+    return mask;
+}
+
+fn mergeForegroundSessionTerminationRequest(
+    current: ForegroundSessionTerminationRequest,
+    signal: std.posix.SIG,
+) ForegroundSessionTerminationRequest {
+    if (current == .force or signal == foreground_session_force_signal) return .force;
+    if (current == .none and signal == std.posix.SIG.TERM) return .graceful;
+    return current;
+}
+
+fn foregroundSessionTerminationRequest() ForegroundSessionTerminationRequest {
+    return @enumFromInt(
+        @as(*volatile std.c.sig_atomic_t, &foreground_session_termination_request).*,
+    );
+}
+
+const ForegroundTerminationAction = enum {
+    none,
+    begin_graceful,
+    force,
+};
+
+fn decideForegroundTerminationAction(
+    request: ForegroundSessionTerminationRequest,
+    termination_started_ms: ?i64,
+    forced: bool,
+    now_ms: i64,
+) ForegroundTerminationAction {
+    if (forced or request == .none) return .none;
+    if (request == .force) return .force;
+    const started_ms = termination_started_ms orelse return .begin_graceful;
+    if (now_ms >= started_ms and
+        now_ms - started_ms >= foreground_target_termination_grace_ms)
+    {
+        return .force;
+    }
+    return .none;
+}
+
+fn foregroundRequestAtDeadline(
+    observed: ForegroundSessionTerminationRequest,
+    owner_alive: bool,
+    deadline_ms: ?i64,
+    now_ms: i64,
+) ForegroundSessionTerminationRequest {
+    if (!owner_alive) return .force;
+    if (observed != .none) return observed;
+    const deadline = deadline_ms orelse return .none;
+    return if (now_ms >= deadline) .force else .none;
+}
+
+fn foregroundSessionOwnerAlive() bool {
+    var poll_fds = [_]std.posix.pollfd{.{
+        .fd = std.posix.STDIN_FILENO,
+        .events = std.posix.POLL.IN,
+        .revents = 0,
+    }};
+    return (std.posix.poll(&poll_fds, 0) catch return false) == 0;
+}
+
+const ChildWaiter = struct {
+    child: *std.process.Child,
+    io: std.Io,
+    ready: std.atomic.Value(bool) = .init(false),
+    result: std.process.Child.WaitError!std.process.Child.Term = undefined,
+    future: ?std.Io.Future(void) = null,
+
+    fn init(child: *std.process.Child) ChildWaiter {
+        return .{
+            .child = child,
+            .io = io_mod.getIo(),
+        };
+    }
+
+    fn start(self: *ChildWaiter) !void {
+        self.future = try std.Io.concurrent(
+            self.io,
+            ChildWaiter.waitMain,
+            .{self},
+        );
+    }
+
+    fn waitMain(self: *ChildWaiter) void {
+        self.result = self.child.wait(self.io);
+        self.ready.store(true, .release);
+    }
+
+    fn isReady(self: *const ChildWaiter) bool {
+        return self.ready.load(.acquire);
+    }
+
+    fn awaitReady(self: *ChildWaiter) !std.process.Child.Term {
+        std.debug.assert(self.isReady());
+        var future = &self.future.?;
+        future.await(self.io);
+        return try self.result;
+    }
+
+    fn awaitDiscard(self: *ChildWaiter) void {
+        var future = &self.future.?;
+        future.await(self.io);
+    }
+
+    fn abort(self: *ChildWaiter, pid: std.posix.pid_t) void {
+        if (self.isReady()) {
+            self.awaitDiscard();
+            return;
+        }
+        signalProcess(pid, std.posix.SIG.KILL) catch {};
+        self.awaitDiscard();
+    }
+};
+
+fn waitForForegroundTarget(
+    target: *std.process.Child,
+    process_witness: ?*const process_tree.DarwinProcessWitness,
+    deadline_ms: ?i64,
+) !std.process.Child.Term {
+    const target_pid = target.id orelse return error.ForegroundTargetMissing;
+    var descendants = try process_tree.Tracker.init(std.heap.page_allocator);
+    defer descendants.deinit();
+    if (process_witness) |witness| {
+        descendants.bindProcessWitness(witness);
+    }
+    if (comptime builtin.os.tag == .macos) {
+        try descendants.refresh(target_pid);
+        try std.posix.kill(target_pid, std.posix.SIG.CONT);
+    }
+    var waiter = ChildWaiter.init(target);
+    try waiter.start();
+    var wait_pending = true;
+    defer if (wait_pending) waiter.abort(target_pid);
+    var termination_started_ms: ?i64 = null;
+    var forced = false;
+    var owner_alive = true;
+
+    while (true) {
+        const now_ms = io_mod.milliTimestamp();
+        if (owner_alive and !foregroundSessionOwnerAlive()) {
+            owner_alive = false;
+            telemetry.log(.warn, "core", .{}, "captured command owner liveness closed; forcing process tree cleanup", .{});
+        }
+        const request = foregroundRequestAtDeadline(
+            foregroundSessionTerminationRequest(),
+            owner_alive,
+            deadline_ms,
+            now_ms,
+        );
+        if (request == .force) {
+            @as(*volatile std.c.sig_atomic_t, &foreground_session_termination_request).* =
+                @intFromEnum(ForegroundSessionTerminationRequest.force);
+        }
+        try refreshForegroundTargetTree(&descendants, target_pid);
+        advanceForegroundTargetTermination(
+            &descendants,
+            request,
+            now_ms,
+            &termination_started_ms,
+            &forced,
+        );
+
+        if (waiter.isReady()) {
+            wait_pending = false;
+            const term = try waiter.awaitReady();
+            try refreshForegroundTargetTree(&descendants, target_pid);
+            advanceForegroundTargetTermination(
+                &descendants,
+                foregroundSessionTerminationRequest(),
+                io_mod.milliTimestamp(),
+                &termination_started_ms,
+                &forced,
+            );
+            if (termination_started_ms) |started_ms| {
+                try waitForForegroundTargetDescendants(
+                    &descendants,
+                    target_pid,
+                    started_ms,
+                    &forced,
+                );
+                return term;
+            }
+            const count = try cleanupCompletedForegroundTarget(
+                &descendants,
+                target_pid,
+            );
+            if (count > 0) {
+                telemetry.log(.info, "core", .{}, "captured command target completed; tracked descendants terminated count={d}", .{count});
+            }
+            return term;
+        }
+        try io_mod.sleep(std.time.ns_per_ms);
+    }
+}
+
+fn cleanupCompletedForegroundTarget(
+    descendants: *process_tree.Tracker,
+    target_pid: std.posix.pid_t,
+) !usize {
+    const started_ms = io_mod.milliTimestamp();
+    var signaled: usize = 0;
+    var empty_scans: u8 = 0;
+    while (io_mod.milliTimestamp() - started_ms <
+        foreground_target_cleanup_wait_ms)
+    {
+        try refreshForegroundTargetTree(descendants, target_pid);
+        signaled += descendants.signalAll(std.posix.SIG.KILL);
+        if (try descendants.anyAlive()) {
+            empty_scans = 0;
+        } else {
+            empty_scans += 1;
+            if (empty_scans >= 2) return signaled;
+        }
+        try io_mod.sleep(std.time.ns_per_ms);
+    }
+    try refreshForegroundTargetTree(descendants, target_pid);
+    signaled += descendants.signalAll(std.posix.SIG.KILL);
+    return signaled;
+}
+
+fn refreshForegroundTargetTree(
+    descendants: *process_tree.Tracker,
+    target_pid: std.posix.pid_t,
+) !void {
+    try descendants.refresh(target_pid);
+    if (comptime builtin.os.tag == .linux) {
+        try descendants.refreshAdditionalRoot(std.c.getpid());
+    }
+    if (comptime builtin.os.tag == .macos) {
+        if (foregroundSessionTerminationRequest() != .none) {
+            try descendants.refreshLineageProcesses();
+        }
+    }
+}
+
+fn advanceForegroundTargetTermination(
+    descendants: *process_tree.Tracker,
+    request: ForegroundSessionTerminationRequest,
+    now_ms: i64,
+    termination_started_ms: *?i64,
+    forced: *bool,
+) void {
+    switch (decideForegroundTerminationAction(
+        request,
+        termination_started_ms.*,
+        forced.*,
+        now_ms,
+    )) {
+        .none => {},
+        .begin_graceful => {
+            termination_started_ms.* = now_ms;
+            const count = descendants.signalOutsideProcessGroup(
+                std.posix.SIG.TERM,
+                std.c.getpid(),
+            );
+            telemetry.log(.info, "core", .{}, "captured command termination reached tracked descendants count={d}", .{count});
+        },
+        .force => {
+            if (termination_started_ms.* == null) termination_started_ms.* = now_ms;
+            forced.* = true;
+            forceKillForegroundTargetDescendants(descendants);
+        },
+    }
+}
+
+fn waitForForegroundTargetDescendants(
+    descendants: *process_tree.Tracker,
+    target_pid: std.posix.pid_t,
+    termination_started_ms: i64,
+    forced: *bool,
+) !void {
+    var empty_scans: u8 = 0;
+    while (true) {
+        try refreshForegroundTargetTree(descendants, target_pid);
+        const now_ms = io_mod.milliTimestamp();
+        if (!forced.* and
+            now_ms - termination_started_ms >= foreground_target_termination_grace_ms)
+        {
+            forced.* = true;
+            forceKillForegroundTargetDescendants(descendants);
+        }
+        if (forced.*) {
+            _ = descendants.signalAll(std.posix.SIG.KILL);
+        }
+        if (try descendants.anyAlive()) {
+            empty_scans = 0;
+        } else {
+            empty_scans += 1;
+            if (empty_scans >= 2) return;
+        }
+        if (forced.* and
+            now_ms - termination_started_ms >=
+                foreground_target_termination_grace_ms + foreground_target_cleanup_wait_ms)
+        {
+            return;
+        }
+        try io_mod.sleep(std.time.ns_per_ms);
+    }
+}
+
+fn forceKillForegroundTargetDescendants(
+    descendants: *process_tree.Tracker,
+) void {
+    const count = descendants.signalAll(std.posix.SIG.KILL);
+    telemetry.log(.warn, "core", .{}, "captured command force-killed tracked descendants count={d}", .{count});
+}
+
+fn writeForegroundSessionReplaceFailure(
+    nonce: []const u8,
+    err: anyerror,
+) void {
+    var buffer: [256]u8 = undefined;
+    const message = std.fmt.bufPrint(
+        &buffer,
+        foreground_session_replace_failure_prefix ++ "{s}:{s}\n",
+        .{ nonce, @errorName(err) },
+    ) catch foreground_session_replace_failure_prefix ++ "unknown\n";
+    std.Io.File.stderr().writeStreamingAll(io_mod.getIo(), message) catch {};
+}
+
+fn exitForegroundSessionSupervisor(term: std.process.Child.Term) noreturn {
+    switch (term) {
+        .exited => |code| std.process.exit(code),
+        .signal => |signal| {
+            if (signal != std.posix.SIG.KILL and signal != std.posix.SIG.STOP) {
+                const default_action: std.posix.Sigaction = .{
+                    .handler = .{ .handler = std.posix.SIG.DFL },
+                    .mask = std.posix.sigemptyset(),
+                    .flags = 0,
+                };
+                std.posix.sigaction(signal, &default_action, null);
+            }
+            var signal_mask = std.posix.sigemptyset();
+            std.posix.sigaddset(&signal_mask, signal);
+            std.posix.sigprocmask(std.posix.SIG.UNBLOCK, &signal_mask, null);
+            std.posix.raise(signal) catch {};
+            std.process.exit(128 + @as(u8, @truncate(@intFromEnum(signal))));
+        },
+        .stopped, .unknown => std.process.exit(127),
+    }
+}
+
+/// Executes one command and returns an owned formatted result.
+pub fn executeCommand(
+    cfg: Config,
+    arena: Allocator,
+    command: []const u8,
+    cwd: []const u8,
+) !command_contract.RunCommandResult {
+    var environment_scope: ?io_mod.EnvironmentScope = if (cfg.environ_map) |map| io_mod.bindEnvironment(map) else null;
+    defer if (environment_scope) |*scope| scope.deinit();
+    var scratch_state = std.heap.ArenaAllocator.init(arena);
+    defer mem_utils.deinit_arena(scratch_state);
+    const scratch = scratch_state.allocator();
+
+    var effective_cfg = cfg;
+    if (effective_cfg.timeout_started_ms == null) effective_cfg.timeout_started_ms = io_mod.milliTimestamp();
+    try ExecutionControl.init(effective_cfg).check();
+    return executeRawBash(arena, scratch, effective_cfg, command, cwd);
+}
+
+pub fn executeCommandInEnvironment(
+    cfg: Config,
+    arena: Allocator,
+    command: []const u8,
+    cwd: []const u8,
+    environment: command_environment.Environment,
+) !command_contract.RunCommandResult {
+    var environment_scope: ?io_mod.EnvironmentScope = if (cfg.environ_map) |map| io_mod.bindEnvironment(map) else null;
+    defer if (environment_scope) |*scope| scope.deinit();
+    switch (environment) {
+        .legacy => return executeCommand(cfg, arena, command, cwd),
+        .workspace_clean => return error.InvalidCommandEnvironment,
+        .clean, .user => {},
+    }
+
+    var scratch_state = std.heap.ArenaAllocator.init(arena);
+    defer mem_utils.deinit_arena(scratch_state);
+    const scratch = scratch_state.allocator();
+
+    var effective_cfg = cfg;
+    if (effective_cfg.timeout_started_ms == null) effective_cfg.timeout_started_ms = io_mod.milliTimestamp();
+    try ExecutionControl.init(effective_cfg).check();
+    const invocation = try shell_resolver.capturedInvocation(scratch, environment, command);
+    telemetry.log(.debug, "core", cfg.telemetry_ctx, "command runner explicit environment={s} shell={s}", .{ @tagName(std.meta.activeTag(environment)), invocation.path });
+    return executeRawInvocation(
+        arena,
+        scratch,
+        effective_cfg,
+        command,
+        cwd,
+        &invocation,
+    );
+}
+
+const ExecutionControl = struct {
+    cancel_flag: ?*std.atomic.Value(bool),
+    timeout_ms: ?usize,
+    started_ms: i64,
+
+    fn init(cfg: Config) ExecutionControl {
+        return .{
+            .cancel_flag = cfg.cancel_flag,
+            .timeout_ms = cfg.timeout_ms,
+            .started_ms = cfg.timeout_started_ms orelse io_mod.milliTimestamp(),
+        };
+    }
+
+    fn check(self: ExecutionControl) !void {
+        return self.checkAt(if (self.timeout_ms != null) io_mod.milliTimestamp() else self.started_ms);
+    }
+
+    fn checkAt(self: ExecutionControl, now_ms: i64) !void {
+        if (cancelRequested(self.cancel_flag)) return error.CancelledBeforeExecution;
+        if (self.timeout_ms) |timeout_ms| {
+            const elapsed_ms: u64 = if (now_ms > self.started_ms) @intCast(now_ms - self.started_ms) else 0;
+            if (elapsed_ms >= timeout_ms) return error.TimeoutExpired;
+        }
+    }
+
+    fn deadlineMs(self: ExecutionControl) ?i64 {
+        const timeout_ms = self.timeout_ms orelse return null;
+        const timeout_i64 = std.math.cast(i64, timeout_ms) orelse return std.math.maxInt(i64);
+        const sum = @addWithOverflow(self.started_ms, timeout_i64);
+        return if (sum[1] == 0) sum[0] else std.math.maxInt(i64);
+    }
+};
+
+fn foreground_supervisor_fallback_deadline_ms(deadline_ms: ?i64) ?i64 {
+    const deadline = deadline_ms orelse return null;
+    return deadline +| foreground_supervisor_handoff_ms;
+}
+
+fn cancelRequested(cancel_flag: ?*std.atomic.Value(bool)) bool {
+    return if (cancel_flag) |flag| flag.load(.seq_cst) else false;
+}
+
+fn emitAcceptedOutputChunk(
+    cfg: Config,
+    stream: CommandOutputStream,
+    bytes: []const u8,
+) !void {
+    if (bytes.len == 0) return;
+    const ctx = cfg.accepted_output_chunk_ctx orelse return;
+    const callback = cfg.on_accepted_output_chunk orelse return;
+    try callback(ctx, cfg.output_chunk_lifecycle_id, stream, bytes);
+}
+
+const CollectedProcess = struct {
+    status: command_contract.CommandStatus,
+    output_incomplete: bool = false,
+    stdout: []const u8,
+    stderr: []const u8,
+    stdout_bytes: usize,
+    stderr_bytes: usize,
+    duration_ms: ?u64 = null,
+    truncated: bool = false,
+    output_file: ?[]const u8 = null,
+    stdout_file: ?[]const u8 = null,
+    stderr_file: ?[]const u8 = null,
+    stdout_preview: StreamPreviewSnapshot = .{},
+    stderr_preview: StreamPreviewSnapshot = .{},
+    cancelled: bool = false,
+};
+
+const StreamPreviewSnapshot = struct {
+    head: []const u8 = "",
+    tail: []const u8 = "",
+    total_bytes: usize = 0,
+    max_bytes: usize = 0,
+};
+
+const StreamPreview = struct {
+    max_bytes: usize,
+    head_limit: usize,
+    tail_limit: usize,
+    total_bytes: usize = 0,
+    head: std.ArrayList(u8) = .empty,
+    tail: std.ArrayList(u8) = .empty,
+
+    fn init(max_bytes: usize) StreamPreview {
+        const head_limit = if (max_bytes == 0) 0 else @max(@as(usize, 1), max_bytes / 4);
+        return .{
+            .max_bytes = max_bytes,
+            .head_limit = head_limit,
+            .tail_limit = if (max_bytes > head_limit) max_bytes - head_limit else 0,
+        };
+    }
+
+    fn deinit(self: *StreamPreview, alloc: Allocator) void {
+        self.head.deinit(alloc);
+        self.tail.deinit(alloc);
+        self.* = undefined;
+    }
+
+    fn append(self: *StreamPreview, alloc: Allocator, bytes: []const u8) !void {
+        if (bytes.len == 0) return;
+        self.total_bytes += bytes.len;
+
+        if (self.head.items.len < self.head_limit) {
+            const take = @min(self.head_limit - self.head.items.len, bytes.len);
+            try self.head.appendSlice(alloc, bytes[0..take]);
+        }
+
+        if (self.tail_limit == 0) return;
+        try self.appendTail(alloc, bytes);
+    }
+
+    fn appendTail(self: *StreamPreview, alloc: Allocator, bytes: []const u8) !void {
+        if (bytes.len >= self.tail_limit) {
+            self.tail.clearRetainingCapacity();
+            try self.tail.appendSlice(alloc, bytes[bytes.len - self.tail_limit ..]);
+            return;
+        }
+
+        if (self.tail.items.len + bytes.len > self.tail_limit) {
+            const drop = self.tail.items.len + bytes.len - self.tail_limit;
+            const keep = self.tail.items.len - drop;
+            std.mem.copyForwards(u8, self.tail.items[0..keep], self.tail.items[drop..]);
+            self.tail.items.len = keep;
+        }
+        try self.tail.appendSlice(alloc, bytes);
+    }
+
+    fn snapshot(self: *StreamPreview, alloc: Allocator) !StreamPreviewSnapshot {
+        return .{
+            .head = try self.head.toOwnedSlice(alloc),
+            .tail = try self.tail.toOwnedSlice(alloc),
+            .total_bytes = self.total_bytes,
+            .max_bytes = self.max_bytes,
+        };
+    }
+};
+
+const ArtifactFile = union(enum) {
+    external: std.Io.File,
+    managed: session_child_store.ManagedFile,
+
+    fn writeAll(self: *ArtifactFile, bytes: []const u8) !void {
+        switch (self.*) {
+            .external => |file| try file.writeStreamingAll(io_mod.getIo(), bytes),
+            .managed => |*file| try file.writeAll(bytes),
+        }
+    }
+
+    fn sync(self: *ArtifactFile) !void {
+        switch (self.*) {
+            .external => |file| try io_mod.syncFile(file),
+            .managed => |*file| try file.sync(),
+        }
+    }
+
+    fn close(self: *ArtifactFile) void {
+        switch (self.*) {
+            .external => |file| file.close(io_mod.getIo()),
+            .managed => |*file| file.deinit(),
+        }
+    }
+};
+
+const CommandArtifact = struct {
+    output_file: []const u8,
+    stdout_file: []const u8,
+    stderr_file: []const u8,
+    output: ArtifactFile,
+    stdout: ArtifactFile,
+    stderr: ArtifactFile,
+    managed_capability: ?*session_child_store.SessionChildCapability = null,
+    output_hasher: std.crypto.hash.sha2.Sha256 =
+        std.crypto.hash.sha2.Sha256.init(.{}),
+
+    fn append(self: *CommandArtifact, stream: CommandOutputStream, bytes: []const u8) !void {
+        if (bytes.len == 0) return;
+        try self.output.writeAll(bytes);
+        switch (stream) {
+            .stdout => try self.stdout.writeAll(bytes),
+            .stderr => try self.stderr.writeAll(bytes),
+        }
+        self.output_hasher.update(bytes);
+    }
+
+    fn close(self: *CommandArtifact) void {
+        self.output.close();
+        self.stdout.close();
+        self.stderr.close();
+    }
+
+    fn sync(self: *CommandArtifact) !void {
+        try self.output.sync();
+        try self.stdout.sync();
+        try self.stderr.sync();
+    }
+
+    fn contentAddressManagedOutput(
+        self: *CommandArtifact,
+        alloc: Allocator,
+    ) !void {
+        const capability = self.managed_capability orelse return;
+        var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+        var hasher = self.output_hasher;
+        hasher.final(&digest);
+        const source_handle = std.fs.path.basename(self.output_file);
+        const target_handle = try artifact_digest.contentAddressedHandle(
+            alloc,
+            source_handle,
+            command_artifact_log_suffix,
+            digest,
+        );
+        defer mem_utils.free(alloc, target_handle);
+        const parent = std.fs.path.dirname(self.output_file) orelse
+            return error.InvalidCommandArtifactPath;
+        const target_path = try std.fs.path.join(
+            alloc,
+            &.{ parent, target_handle },
+        );
+        errdefer mem_utils.free(alloc, target_path);
+        capability.rename(
+            .command_artifacts,
+            source_handle,
+            target_handle,
+        ) catch |err| {
+            if (err == error.SessionChildCommitIndeterminate and
+                try capability.confirmIndeterminateEntry(
+                    .command_artifacts,
+                    target_handle,
+                ))
+            {
+                self.output_file = target_path;
+                telemetry.log(.warn, "core", .{}, "command artifact rename durability confirmed handle={s}", .{target_handle});
+                return;
+            }
+            return err;
+        };
+        self.output_file = target_path;
+    }
+};
+
+const OutputCollector = struct {
+    alloc: Allocator,
+    cfg: Config,
+    stdout: std.ArrayList(u8) = .empty,
+    stderr: std.ArrayList(u8) = .empty,
+    stdout_preview: StreamPreview,
+    stderr_preview: StreamPreview,
+    stdout_bytes: usize = 0,
+    stderr_bytes: usize = 0,
+    artifact: ?CommandArtifact = null,
+
+    fn init(alloc: Allocator, cfg: Config) OutputCollector {
+        const preview_limit = streamPreviewLimit(cfg.max_command_output_bytes);
+        return .{
+            .alloc = alloc,
+            .cfg = cfg,
+            .stdout_preview = StreamPreview.init(preview_limit),
+            .stderr_preview = StreamPreview.init(preview_limit),
+        };
+    }
+
+    fn deinit(self: *OutputCollector) void {
+        if (self.artifact) |*artifact| artifact.close();
+        self.stdout.deinit(self.alloc);
+        self.stderr.deinit(self.alloc);
+        self.stdout_preview.deinit(self.alloc);
+        self.stderr_preview.deinit(self.alloc);
+        self.* = undefined;
+    }
+
+    fn append(self: *OutputCollector, stream: CommandOutputStream, bytes: []const u8) !void {
+        if (bytes.len == 0) return;
+
+        switch (stream) {
+            .stdout => {
+                self.stdout_bytes += bytes.len;
+                try self.stdout_preview.append(self.alloc, bytes);
+            },
+            .stderr => {
+                self.stderr_bytes += bytes.len;
+                try self.stderr_preview.append(self.alloc, bytes);
+            },
+        }
+
+        if (self.artifact) |*artifact| {
+            try artifact.append(stream, bytes);
+            return;
+        }
+
+        switch (stream) {
+            .stdout => try self.stdout.appendSlice(self.alloc, bytes),
+            .stderr => try self.stderr.appendSlice(self.alloc, bytes),
+        }
+
+        if (self.totalBytes() > self.cfg.max_command_output_bytes) {
+            try self.startArtifact();
+        }
+    }
+
+    fn finish(
+        self: *OutputCollector,
+        status: command_contract.CommandStatus,
+        output_incomplete: bool,
+    ) !CollectedProcess {
+        if (self.artifact) |*artifact| {
+            try artifact.sync();
+            try artifact.contentAddressManagedOutput(self.alloc);
+            const truncated = self.totalBytes() > self.cfg.max_command_output_bytes;
+            return .{
+                .status = status,
+                .output_incomplete = output_incomplete,
+                .stdout = "",
+                .stderr = "",
+                .stdout_bytes = self.stdout_bytes,
+                .stderr_bytes = self.stderr_bytes,
+                .truncated = truncated,
+                .output_file = artifact.output_file,
+                .stdout_file = artifact.stdout_file,
+                .stderr_file = artifact.stderr_file,
+                .stdout_preview = if (truncated) try self.stdout_preview.snapshot(self.alloc) else .{},
+                .stderr_preview = if (truncated) try self.stderr_preview.snapshot(self.alloc) else .{},
+            };
+        }
+
+        return .{
+            .status = status,
+            .output_incomplete = output_incomplete,
+            .stdout = try self.stdout.toOwnedSlice(self.alloc),
+            .stderr = try self.stderr.toOwnedSlice(self.alloc),
+            .stdout_bytes = self.stdout_bytes,
+            .stderr_bytes = self.stderr_bytes,
+        };
+    }
+
+    fn totalBytes(self: OutputCollector) usize {
+        return self.stdout_bytes + self.stderr_bytes;
+    }
+
+    fn startArtifact(self: *OutputCollector) !void {
+        if (self.artifact != null) return;
+        var artifact = try createCommandArtifact(
+            self.alloc,
+            self.cfg.command_artifact_capability,
+            self.cfg.command_artifact_dir,
+        );
+        errdefer artifact.close();
+        try artifact.append(.stdout, self.stdout.items);
+        try artifact.append(.stderr, self.stderr.items);
+        telemetry.log(.info, "core", self.cfg.telemetry_ctx, "command output artifact created output_file={s} stdout_file={s} stderr_file={s} stdout_bytes={d} stderr_bytes={d}", .{ artifact.output_file, artifact.stdout_file, artifact.stderr_file, self.stdout_bytes, self.stderr_bytes });
+        self.stdout.clearRetainingCapacity();
+        self.stderr.clearRetainingCapacity();
+        self.artifact = artifact;
+    }
+};
+
+fn finishCollectedProcess(
+    output: *OutputCollector,
+    status: command_contract.CommandStatus,
+    output_incomplete: bool,
+    duration_ms: u64,
+    source: TerminationSource,
+    preserve_cancelled_status: bool,
+) !CollectedProcess {
+    switch (source) {
+        .timed_out => return error.TimeoutExpired,
+        .natural => {},
+        .cancelled => {
+            if (!preserve_cancelled_status and output.totalBytes() == 0) {
+                return error.Cancelled;
+            }
+            if (output.totalBytes() != 0 and output.artifact == null) {
+                output.startArtifact() catch |err| {
+                    telemetry.log(.err, "core", output.cfg.telemetry_ctx, "cancelled command artifact promotion failed err={s}", .{@errorName(err)});
+                    return error.Cancelled;
+                };
+            }
+        },
+    }
+
+    var result = output.finish(status, output_incomplete) catch |err| {
+        if (source != .cancelled) return err;
+        telemetry.log(.err, "core", output.cfg.telemetry_ctx, "cancelled command artifact finalization failed err={s}", .{@errorName(err)});
+        return error.Cancelled;
+    };
+    result.duration_ms = duration_ms;
+    result.cancelled = source == .cancelled;
+    return result;
+}
+
+fn executeProcess(scratch: Allocator, cfg: Config, argv: []const []const u8, cwd: []const u8) !CollectedProcess {
+    const started_ms = io_mod.milliTimestamp();
+    const isolate_process_group = builtin.os.tag != .windows and builtin.os.tag != .wasi;
+    var child = try std.process.spawn(io_mod.getIo(), .{
+        .argv = argv,
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+        .cwd = .{ .path = cwd },
+        .environ_map = cfg.environ_map orelse io_mod.environMap(),
+        .pgid = if (isolate_process_group) 0 else null,
+    });
+
+    var output = OutputCollector.init(scratch, cfg);
+    defer output.deinit();
+
+    const process_group_id = if (isolate_process_group) child.id else null;
+    const collected = try collectSpawnedProcess(
+        scratch,
+        &child,
+        &output,
+        cfg,
+        null,
+        process_group_id,
+        .process_group,
+    );
+    const duration_ms = elapsedMs(started_ms, io_mod.milliTimestamp());
+
+    return finishCollectedProcess(
+        &output,
+        collected.status,
+        collected.output_incomplete,
+        duration_ms,
+        collected.source,
+        cfg.force_cancel_flag != null,
+    );
+}
+
+fn executeProcessWithScript(
+    scratch: Allocator,
+    cfg: Config,
+    argv: []const []const u8,
+    cwd: []const u8,
+    script: []const u8,
+) !CollectedProcess {
+    if (comptime supports_foreground_session) {
+        return executeProcessWithDetachedSession(
+            scratch,
+            cfg,
+            argv,
+            cwd,
+            script,
+        );
+    }
+    return executeProcessWithScriptUnisolated(
+        scratch,
+        cfg,
+        argv,
+        cwd,
+        script,
+    );
+}
+
+const ForegroundSessionPhase = enum {
+    pre_ready,
+    group_ready,
+};
+
+fn executeProcessWithDetachedSession(
+    scratch: Allocator,
+    cfg: Config,
+    argv: []const []const u8,
+    cwd: []const u8,
+    script: []const u8,
+) !CollectedProcess {
+    var writer_lease = try workspace_coordination.acquire_writer(scratch, cfg.workspace_root orelse cwd);
+    defer writer_lease.release();
+    const executable = try foregroundSessionExecutable(scratch);
+    var nonce_bytes: [foreground_session_failure_nonce_bytes]u8 = undefined;
+    io_mod.getIo().random(&nonce_bytes);
+    const nonce = std.fmt.bytesToHex(nonce_bytes, .lower);
+    var failure_marker: [foreground_session_replace_failure_marker_bytes]u8 = undefined;
+    @memcpy(
+        failure_marker[0..foreground_session_replace_failure_prefix.len],
+        foreground_session_replace_failure_prefix,
+    );
+    @memcpy(
+        failure_marker[foreground_session_replace_failure_prefix.len..][0..nonce.len],
+        &nonce,
+    );
+    failure_marker[failure_marker.len - 1] = ':';
+
+    var helper_argv: std.ArrayList([]const u8) = .empty;
+    try helper_argv.append(scratch, executable);
+    try helper_argv.append(scratch, foreground_session_token);
+    const deadline_ms = ExecutionControl.init(cfg).deadlineMs();
+    const supervisor_deadline_ms = foreground_supervisor_fallback_deadline_ms(deadline_ms);
+    const deadline_text = if (supervisor_deadline_ms) |value|
+        try std.fmt.allocPrint(scratch, "{d}", .{value})
+    else
+        "none";
+    try helper_argv.append(scratch, deadline_text);
+    try helper_argv.append(scratch, cfg.workspace_root orelse cwd);
+    try helper_argv.appendSlice(scratch, argv);
+
+    const started_ms = io_mod.milliTimestamp();
+    var child = try std.process.spawn(io_mod.getIo(), .{
+        .argv = helper_argv.items,
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .pipe,
+        .cwd = .{ .path = cwd },
+        .environ_map = cfg.environ_map orelse io_mod.environMap(),
+    });
+
+    var output = OutputCollector.init(scratch, cfg);
+    defer output.deinit();
+
+    var phase: ForegroundSessionPhase = .pre_ready;
+    var child_needs_cleanup = true;
+    errdefer if (child_needs_cleanup) {
+        cleanupForegroundSessionChild(&child, phase);
+    };
+
+    try waitForForegroundSessionReady(&child, cfg);
+    phase = .group_ready;
+    try ExecutionControl.init(cfg).check();
+
+    const script_write = child.stdin orelse return error.SpawnFailed;
+    child.stdin = null;
+    defer script_write.close(io_mod.getIo());
+
+    var script_length: [foreground_session_script_length_bytes]u8 = undefined;
+    std.mem.writeInt(u64, &script_length, @intCast(script.len), .little);
+    try script_write.writeStreamingAll(io_mod.getIo(), &nonce);
+    try script_write.writeStreamingAll(
+        io_mod.getIo(),
+        &.{foreground_session_release_byte},
+    );
+    try script_write.writeStreamingAll(io_mod.getIo(), &script_length);
+    try script_write.writeStreamingAll(io_mod.getIo(), script);
+
+    var launch_failure_probe = ForegroundLaunchFailureProbe.init(&failure_marker);
+    const process_group_id = child.id;
+    child_needs_cleanup = false;
+    var collected = try collectSpawnedProcess(
+        scratch,
+        &child,
+        &output,
+        cfg,
+        &launch_failure_probe,
+        process_group_id,
+        .foreground_supervisor,
+    );
+    collected.source = reconcileForegroundTerminationSource(
+        collected.source,
+        deadline_ms,
+        io_mod.milliTimestamp(),
+    );
+    const duration_ms = elapsedMs(started_ms, io_mod.milliTimestamp());
+
+    if (foregroundSessionReplacementError(
+        collected.status,
+        launch_failure_probe,
+    )) |launch_err| return launch_err;
+    return finishCollectedProcess(
+        &output,
+        collected.status,
+        collected.output_incomplete,
+        duration_ms,
+        collected.source,
+        cfg.force_cancel_flag != null,
+    );
+}
+
+fn foregroundSessionExecutable(scratch: Allocator) ![]const u8 {
+    if (comptime builtin.is_test) {
+        const path_z = std.c.getenv("REIRIN_TEST_PRODUCT_EXE") orelse
+            return error.TestProductExecutableMissing;
+        return std.mem.sliceTo(path_z, 0);
+    }
+    return self_exe.pathForReexec(scratch);
+}
+
+fn waitForForegroundSessionReady(
+    child: *std.process.Child,
+    cfg: Config,
+) !void {
+    return waitForForegroundSessionReadyWithClock(child, cfg, RealtimeClock{});
+}
+
+const RealtimeClock = struct {
+    fn nowMs(_: @This()) i64 {
+        return io_mod.milliTimestamp();
+    }
+};
+
+fn waitForForegroundSessionReadyWithClock(
+    child: *std.process.Child,
+    cfg: Config,
+    clock: anytype,
+) !void {
+    const ready_read = child.stderr orelse return error.SpawnFailed;
+    const setup_started_ms = clock.nowMs();
+    const control = ExecutionControl.init(cfg);
+
+    while (true) {
+        const now_ms = clock.nowMs();
+        try control.checkAt(now_ms);
+        const setup_elapsed_ms = if (now_ms > setup_started_ms)
+            now_ms - setup_started_ms
+        else
+            0;
+        if (setup_elapsed_ms >= foreground_session_setup_timeout_ms) {
+            return error.ForegroundSessionSetupTimedOut;
+        }
+
+        const remaining_ms = foreground_session_setup_timeout_ms - setup_elapsed_ms;
+        const poll_timeout_ms: i32 = @intCast(@min(@as(i64, 50), remaining_ms));
+        var poll_fds = [_]std.posix.pollfd{.{
+            .fd = ready_read.handle,
+            .events = std.posix.POLL.IN,
+            .revents = 0,
+        }};
+        if (try std.posix.poll(&poll_fds, poll_timeout_ms) == 0) continue;
+
+        const revents = poll_fds[0].revents;
+        if ((revents & std.posix.POLL.IN) != 0) {
+            var marker: [1]u8 = undefined;
+            const marker_len = try std.posix.read(ready_read.handle, &marker);
+            if (marker_len == 0) return error.ForegroundSessionSetupFailed;
+            if (marker[0] != foreground_session_ready_byte) {
+                return error.InvalidForegroundSessionReady;
+            }
+            return;
+        }
+        if ((revents & (std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0) {
+            return error.ForegroundSessionSetupFailed;
+        }
+    }
+}
+
+fn cleanupForegroundSessionChild(
+    child: *std.process.Child,
+    phase: ForegroundSessionPhase,
+) void {
+    if (comptime !supports_foreground_session) {
+        cleanupChild(child);
+        return;
+    }
+    const pid = child.id orelse return;
+    const target_pid = switch (phase) {
+        .pre_ready => pid,
+        .group_ready => -pid,
+    };
+    std.posix.kill(target_pid, std.posix.SIG.KILL) catch |err| switch (err) {
+        error.ProcessNotFound => {},
+        else => telemetry.log(.warn, "core", .{}, "foreground session cleanup kill failed phase={s} err={s}", .{ @tagName(phase), @errorName(err) }),
+    };
+    _ = child.wait(io_mod.getIo()) catch |err| {
+        telemetry.log(.warn, "core", .{}, "foreground session cleanup wait failed phase={s} err={s}", .{ @tagName(phase), @errorName(err) });
+    };
+}
+
+fn foregroundSessionReplacementError(
+    status: command_contract.CommandStatus,
+    probe: ForegroundLaunchFailureProbe,
+) ?(std.process.ReplaceError || error{CommandLaunchFailed}) {
+    switch (status) {
+        .exit_code => |code| if (code != foreground_session_replace_failure_exit_code) return null,
+        else => return null,
+    }
+    if (probe.status != .failed) return null;
+    return probe.replacement_error orelse error.CommandLaunchFailed;
+}
+
+fn executeProcessWithScriptUnisolated(
+    scratch: Allocator,
+    cfg: Config,
+    argv: []const []const u8,
+    cwd: []const u8,
+    script: []const u8,
+) !CollectedProcess {
+    const started_ms = io_mod.milliTimestamp();
+    var child = try std.process.spawn(io_mod.getIo(), .{
+        .argv = argv,
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .pipe,
+        .cwd = .{ .path = cwd },
+        .pgid = if (builtin.os.tag != .windows and builtin.os.tag != .wasi) 0 else null,
+    });
+
+    var output = OutputCollector.init(scratch, cfg);
+    defer output.deinit();
+
+    var child_needs_cleanup = true;
+    errdefer if (child_needs_cleanup) cleanupChild(&child);
+
+    var script_write = child.stdin orelse return error.SpawnFailed;
+    child.stdin = null;
+    var script_write_open = true;
+    errdefer if (script_write_open) script_write.close(io_mod.getIo());
+    try script_write.writeStreamingAll(io_mod.getIo(), script);
+    script_write.close(io_mod.getIo());
+    script_write_open = false;
+
+    const process_group_id = child.id;
+    child_needs_cleanup = false;
+    const collected = try collectSpawnedProcess(
+        scratch,
+        &child,
+        &output,
+        cfg,
+        null,
+        process_group_id,
+        .process_group,
+    );
+    const duration_ms = elapsedMs(started_ms, io_mod.milliTimestamp());
+
+    return finishCollectedProcess(
+        &output,
+        collected.status,
+        collected.output_incomplete,
+        duration_ms,
+        collected.source,
+        cfg.force_cancel_flag != null,
+    );
+}
+
+fn streamPreviewLimit(max_command_output_bytes: usize) usize {
+    if (max_command_output_bytes == 0) return 0;
+    return @max(@as(usize, 1), max_command_output_bytes / 2);
+}
+
+fn createCommandArtifact(
+    alloc: Allocator,
+    capability: ?*session_child_store.SessionChildCapability,
+    preferred_dir: ?[]const u8,
+) !CommandArtifact {
+    if (capability) |managed| {
+        return createManagedCommandArtifact(alloc, managed);
+    }
+    if (preferred_dir) |dir| {
+        if (createCommandArtifactInDir(alloc, dir)) |artifact| {
+            return artifact;
+        } else |err| {
+            telemetry.log(.warn, "core", .{}, "command artifact preferred dir failed dir={s} err={s}", .{ dir, @errorName(err) });
+        }
+    }
+
+    const fallback_dir = try fallbackCommandArtifactDir(alloc);
+    defer mem_utils.free(alloc, fallback_dir);
+    return createCommandArtifactInDir(alloc, fallback_dir);
+}
+
+fn createManagedCommandArtifact(
+    alloc: Allocator,
+    capability: *session_child_store.SessionChildCapability,
+) !CommandArtifact {
+    const stem = try std.fmt.allocPrint(
+        alloc,
+        "{s}{d}-{d}",
+        .{
+            command_artifact_file_prefix,
+            io_mod.milliTimestamp(),
+            io_mod.nanoTimestamp(),
+        },
+    );
+    defer mem_utils.free(alloc, stem);
+    const output_name = try artifactName(
+        alloc,
+        stem,
+        command_artifact_log_suffix,
+    );
+    defer mem_utils.free(alloc, output_name);
+    const stdout_name = try artifactName(
+        alloc,
+        stem,
+        command_artifact_stdout_suffix,
+    );
+    defer mem_utils.free(alloc, stdout_name);
+    const stderr_name = try artifactName(
+        alloc,
+        stem,
+        command_artifact_stderr_suffix,
+    );
+    defer mem_utils.free(alloc, stderr_name);
+
+    var output = try capability.createExclusiveFile(
+        alloc,
+        .command_artifacts,
+        output_name,
+    );
+    errdefer {
+        output.deinit();
+        capability.delete(.command_artifacts, output_name) catch {};
+    }
+    var stdout = try capability.createExclusiveFile(
+        alloc,
+        .command_artifacts,
+        stdout_name,
+    );
+    errdefer {
+        stdout.deinit();
+        capability.delete(.command_artifacts, stdout_name) catch {};
+    }
+    var stderr = try capability.createExclusiveFile(
+        alloc,
+        .command_artifacts,
+        stderr_name,
+    );
+    errdefer {
+        stderr.deinit();
+        capability.delete(.command_artifacts, stderr_name) catch {};
+    }
+    const output_file = try mem_utils.dupe(alloc, output.displayPath().?);
+    errdefer mem_utils.free(alloc, output_file);
+    const stdout_file = try mem_utils.dupe(alloc, stdout.displayPath().?);
+    errdefer mem_utils.free(alloc, stdout_file);
+    const stderr_file = try mem_utils.dupe(alloc, stderr.displayPath().?);
+    errdefer mem_utils.free(alloc, stderr_file);
+
+    return .{
+        .output_file = output_file,
+        .stdout_file = stdout_file,
+        .stderr_file = stderr_file,
+        .output = .{ .managed = output },
+        .stdout = .{ .managed = stdout },
+        .stderr = .{ .managed = stderr },
+        .managed_capability = capability,
+    };
+}
+
+fn createCommandArtifactInDir(alloc: Allocator, dir: []const u8) !CommandArtifact {
+    try config_runtime.makeAbsolutePath(dir);
+
+    const stem = try std.fmt.allocPrint(
+        alloc,
+        "{s}{d}-{d}",
+        .{ command_artifact_file_prefix, io_mod.milliTimestamp(), io_mod.nanoTimestamp() },
+    );
+    defer mem_utils.free(alloc, stem);
+
+    const output_file = try artifactPath(alloc, dir, stem, command_artifact_log_suffix);
+    errdefer mem_utils.free(alloc, output_file);
+    const stdout_file = try artifactPath(alloc, dir, stem, command_artifact_stdout_suffix);
+    errdefer mem_utils.free(alloc, stdout_file);
+    const stderr_file = try artifactPath(alloc, dir, stem, command_artifact_stderr_suffix);
+    errdefer mem_utils.free(alloc, stderr_file);
+
+    const zio = io_mod.getIo();
+    var output = try std.Io.Dir.createFileAbsolute(zio, output_file, .{ .truncate = true });
+    errdefer output.close(zio);
+    var stdout = try std.Io.Dir.createFileAbsolute(zio, stdout_file, .{ .truncate = true });
+    errdefer stdout.close(zio);
+    var stderr = try std.Io.Dir.createFileAbsolute(zio, stderr_file, .{ .truncate = true });
+    errdefer stderr.close(zio);
+
+    return .{
+        .output_file = output_file,
+        .stdout_file = stdout_file,
+        .stderr_file = stderr_file,
+        .output = .{ .external = output },
+        .stdout = .{ .external = stdout },
+        .stderr = .{ .external = stderr },
+    };
+}
+
+fn artifactName(
+    alloc: Allocator,
+    stem: []const u8,
+    suffix: []const u8,
+) ![]u8 {
+    return std.fmt.allocPrint(alloc, "{s}{s}", .{ stem, suffix });
+}
+
+fn artifactPath(alloc: Allocator, dir: []const u8, stem: []const u8, suffix: []const u8) ![]u8 {
+    const name = try std.fmt.allocPrint(alloc, "{s}{s}", .{ stem, suffix });
+    defer mem_utils.free(alloc, name);
+    return std.fs.path.join(alloc, &.{ dir, name });
+}
+
+fn fallbackCommandArtifactDir(alloc: Allocator) ![]u8 {
+    const temp_root = if (builtin.os.tag == .windows)
+        io_mod.getenv("TEMP") orelse return error.TemporaryDirectoryUnavailable
+    else
+        io_mod.getenv("TMPDIR") orelse "/tmp";
+    const pid_text = try std.fmt.allocPrint(alloc, "{d}", .{currentProcessId()});
+    defer mem_utils.free(alloc, pid_text);
+    return std.fs.path.join(alloc, &.{ temp_root, command_artifact_fallback_dir_name, pid_text });
+}
+
+fn currentProcessId() u64 {
+    if (comptime builtin.os.tag == .windows) return std.os.windows.GetCurrentProcessId();
+    return @intCast(std.c.getpid());
+}
+
+fn elapsedMs(started_ms: i64, finished_ms: i64) u64 {
+    return if (finished_ms > started_ms) @intCast(finished_ms - started_ms) else 0;
+}
+
+fn executeRawBash(
+    alloc: Allocator,
+    scratch: Allocator,
+    cfg: Config,
+    command: []const u8,
+    cwd: []const u8,
+) !command_contract.RunCommandResult {
+    if (builtin.os.tag == .windows) {
+        const environment = try shell_resolver.environment(scratch, null, null);
+        const invocation = try shell_resolver.capturedInvocation(scratch, environment, command);
+        const result = try executeProcess(scratch, cfg, invocation.argv(), cwd);
+        return formatCollectedOutput(cfg.telemetry_ctx, alloc, command, cwd, result);
+    }
+
+    const argv = [_][]const u8{
+        "sh",
+        "-lc",
+        script_from_stdin_launcher,
+    };
+    const result = try executeProcessWithScript(
+        scratch,
+        cfg,
+        &argv,
+        cwd,
+        command,
+    );
+    return formatCollectedOutput(cfg.telemetry_ctx, alloc, command, cwd, result);
+}
+
+fn executeRawInvocation(
+    alloc: Allocator,
+    scratch: Allocator,
+    cfg: Config,
+    command: []const u8,
+    cwd: []const u8,
+    invocation: *const shell_resolver.Invocation,
+) !command_contract.RunCommandResult {
+    if (builtin.os.tag == .windows) {
+        const result = try executeProcess(scratch, cfg, invocation.argv(), cwd);
+        return formatCollectedOutput(cfg.telemetry_ctx, alloc, command, cwd, result);
+    }
+    if (builtin.os.tag == .wasi) {
+        return error.InvalidCommandEnvironment;
+    }
+    const result = try executeProcessWithScript(
+        scratch,
+        cfg,
+        invocation.argv(),
+        cwd,
+        "",
+    );
+    return formatCollectedOutput(cfg.telemetry_ctx, alloc, command, cwd, result);
+}
+
+test "explicit captured profiles execute exact shells without synthetic stderr" {
+    try test_tier.requireSlow();
+    var lease_home: test_env.LeaseHome = undefined;
+    try lease_home.install(std.testing.allocator);
+    defer lease_home.deinit(std.testing.allocator);
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi)
+        return test_tier.skip(.platform_unsupported, "requires POSIX shells");
+    std.Io.Dir.accessAbsolute(io_mod.getIo(), "/bin/bash", .{}) catch
+        return test_tier.skip(.missing_tool, "/bin/bash is unavailable");
+    const shell_path = "/bin/bash";
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cfg = Config{
+        .max_command_output_bytes = 16 * 1024,
+    };
+    const command = "printf 'profile-stdout'; printf 'profile-stderr' >&2";
+
+    const clean = try executeCommandInEnvironment(
+        cfg,
+        arena,
+        command,
+        lease_home.root,
+        .{ .clean = shell_path },
+    );
+    try std.testing.expect(std.mem.find(u8, clean.output, "profile-stdout") != null);
+    try std.testing.expect(std.mem.find(u8, clean.output, "profile-stderr") != null);
+
+    const user = try executeCommandInEnvironment(
+        cfg,
+        arena,
+        command,
+        lease_home.root,
+        .{ .user = shell_path },
+    );
+    try std.testing.expectEqualStrings(
+        "exit_code=0\n<stdout>\nprofile-stdout\n</stdout>\n<stderr>\nprofile-stderr\n</stderr>\n",
+        user.output,
+    );
+}
+
+test "zsh user profile reports natural SIGTERM after alias-safe startup" {
+    try test_tier.requireSlow();
+    var lease_home: test_env.LeaseHome = undefined;
+    try lease_home.install(std.testing.allocator);
+    defer lease_home.deinit(std.testing.allocator);
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi)
+        return test_tier.skip(.platform_unsupported, "requires POSIX shells");
+    std.Io.Dir.accessAbsolute(io_mod.getIo(), "/bin/zsh", .{}) catch
+        return test_tier.skip(.missing_tool, "/bin/zsh is unavailable");
+
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    try tmp.dir.createDirPath(io_mod.getIo(), "wrapper");
+
+    const home = try io_mod.dirRealpathAlloc(arena, tmp.dir, "home");
+    const workspace = try io_mod.dirRealpathAlloc(arena, tmp.dir, "workspace");
+    const wrapper_dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, "wrapper");
+    const wrapper_path = try std.fs.path.join(arena, &.{ wrapper_dir, "zsh" });
+    const quoted_home = try shellQuote(arena, home);
+
+    {
+        var zshrc = try tmp.dir.createFile(
+            io_mod.getIo(),
+            "home/.zshrc",
+            .{ .truncate = true },
+        );
+        defer zshrc.close(io_mod.getIo());
+        try zshrc.writeStreamingAll(
+            io_mod.getIo(),
+            "alias builtin='print -r -- INTERCEPTED'\n",
+        );
+    }
+    {
+        var wrapper = try tmp.dir.createFile(
+            io_mod.getIo(),
+            "wrapper/zsh",
+            .{ .truncate = true },
+        );
+        defer wrapper.close(io_mod.getIo());
+        const source = try std.fmt.allocPrint(
+            arena,
+            "#!/bin/sh\nexport HOME={s}\nexport ZDOTDIR={s}\nexec /bin/zsh \"$@\"\n",
+            .{ quoted_home, quoted_home },
+        );
+        try wrapper.writeStreamingAll(io_mod.getIo(), source);
+        try wrapper.setPermissions(
+            io_mod.getIo(),
+            std.Io.File.Permissions.fromMode(0o700),
+        );
+    }
+
+    const config = Config{ .max_command_output_bytes = 4096 };
+    const signaled = try executeCommandInEnvironment(
+        config,
+        arena,
+        "kill -TERM $$",
+        workspace,
+        .{ .user = wrapper_path },
+    );
+    try std.testing.expect(std.mem.startsWith(u8, signaled.output, "signal=15\n"));
+    const foreground = signaled.command_result.?;
+    try std.testing.expectEqual(@as(?i64, null), foreground.exit_code);
+    try std.testing.expectEqual(@as(?u32, @intFromEnum(std.posix.SIG.TERM)), foreground.signal);
+
+    const trapped = try executeCommandInEnvironment(
+        config,
+        arena,
+        "trap 'exit 42' TERM; kill -TERM $$",
+        workspace,
+        .{ .user = wrapper_path },
+    );
+    try std.testing.expectEqual(@as(?i64, 42), trapped.command_result.?.exit_code);
+    try std.testing.expectEqual(@as(?u32, null), trapped.command_result.?.signal);
+}
+
+fn commandStatusFromTerm(term: std.process.Child.Term) command_contract.CommandStatus {
+    return switch (term) {
+        .exited => |code| .{ .exit_code = @intCast(code) },
+        .signal => |sig| .{ .signal = @intFromEnum(sig) },
+        .stopped, .unknown => .indeterminate,
+    };
+}
+
+fn formatCollectedOutput(telemetry_ctx: telemetry.Context, alloc: Allocator, command: []const u8, cwd: []const u8, result: CollectedProcess) !command_contract.RunCommandResult {
+    return formatCollectedOutputValue(alloc, command, cwd, result) catch |err| {
+        if (!result.cancelled) return err;
+        telemetry.log(.err, "core", telemetry_ctx, "cancelled command result formatting failed err={s}", .{@errorName(err)});
+        return error.Cancelled;
+    };
+}
+
+fn formatCollectedOutputValue(alloc: Allocator, command: []const u8, cwd: []const u8, result: CollectedProcess) !command_contract.RunCommandResult {
+    if (result.output_file == null) return command_contract.formatCommandResult(alloc, .{
+        .command = command,
+        .cwd = cwd,
+        .status = result.status,
+        .stdout_display = result.stdout,
+        .stderr_display = result.stderr,
+        .stdout_bytes = result.stdout.len,
+        .stderr_bytes = result.stderr.len,
+        .output_incomplete = result.output_incomplete,
+        .duration_ms = result.duration_ms,
+    });
+
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer mem_utils.deinitWriter(&out);
+    try command_contract.writeStatusLine(&out.writer, result.status);
+    try out.writer.print("truncated={s}\n", .{if (result.truncated) "true" else "false"});
+    try out.writer.print("stdout_bytes={d}\n", .{result.stdout_bytes});
+    try out.writer.print("stderr_bytes={d}\n", .{result.stderr_bytes});
+    if (result.output_file) |path| try out.writer.print("output_file={s}\n", .{path});
+    if (result.stdout_file) |path| try out.writer.print("stdout_file={s}\n", .{path});
+    if (result.stderr_file) |path| try out.writer.print("stderr_file={s}\n", .{path});
+    if (result.truncated) {
+        try writePreviewEnvelope(alloc, &out.writer, "stdout", result.stdout_preview);
+        try writePreviewEnvelope(alloc, &out.writer, "stderr", result.stderr_preview);
+    }
+    const output = try out.toOwnedSlice();
+    const status = command_contract.projectStatus(result.status);
+    return .{
+        .output = output,
+        .cancelled = result.cancelled,
+        .command_result = .{
+            .command = command,
+            .cwd = cwd,
+            .exit_code = status.exit_code,
+            .signal = status.signal,
+            .termination_indeterminate = status.termination_indeterminate,
+            .output_incomplete = result.output_incomplete,
+            .duration_ms = result.duration_ms,
+            .stdout_bytes = result.stdout_bytes,
+            .stderr_bytes = result.stderr_bytes,
+            .truncated = result.truncated,
+            .output_file = metadataField(output, "output_file="),
+            .stdout_file = metadataField(output, "stdout_file="),
+            .stderr_file = metadataField(output, "stderr_file="),
+        },
+    };
+}
+
+fn writePreviewEnvelope(alloc: Allocator, writer: *std.Io.Writer, label: []const u8, preview: StreamPreviewSnapshot) !void {
+    if (preview.total_bytes == 0) return;
+
+    try writer.print("<{s}>\n", .{label});
+    var scratch_state = std.heap.ArenaAllocator.init(alloc);
+    defer mem_utils.deinit_arena(scratch_state);
+    const scratch = scratch_state.allocator();
+
+    if (preview.total_bytes <= preview.max_bytes) {
+        var full: std.Io.Writer.Allocating = .init(scratch);
+        defer mem_utils.deinitWriter(&full);
+        try full.writer.writeAll(preview.head);
+        const overlap = if (preview.head.len + preview.tail.len > preview.total_bytes)
+            preview.head.len + preview.tail.len - preview.total_bytes
+        else
+            0;
+        if (preview.tail.len > overlap) try full.writer.writeAll(preview.tail[overlap..]);
+        const safe = try text_utils.sanitizeModelText(scratch, full.writer.buffered());
+        try writer.writeAll(safe);
+        if (!std.mem.endsWith(u8, safe, "\n")) try writer.writeByte('\n');
+        try writer.print("</{s}>\n", .{label});
+        return;
+    }
+
+    const safe_head = try text_utils.sanitizeModelText(scratch, preview.head);
+    const safe_tail = try text_utils.sanitizeModelText(scratch, preview.tail);
+    const omitted = preview.total_bytes - preview.max_bytes;
+    if (safe_head.len > 0) {
+        try writer.writeAll(safe_head);
+        if (!std.mem.endsWith(u8, safe_head, "\n")) try writer.writeByte('\n');
+    }
+    try writer.print("[... {d} bytes truncated ...]\n", .{omitted});
+    if (safe_tail.len > 0) {
+        try writer.writeAll(safe_tail);
+        if (!std.mem.endsWith(u8, safe_tail, "\n")) try writer.writeByte('\n');
+    }
+    try writer.print("</{s}>\n", .{label});
+}
+
+const TerminationSource = enum {
+    natural,
+    cancelled,
+    timed_out,
+};
+
+const CollectedOutput = struct {
+    source: TerminationSource,
+    output_incomplete: bool = false,
+};
+
+fn reconcileForegroundTerminationSource(
+    source: TerminationSource,
+    deadline_ms: ?i64,
+    now_ms: i64,
+) TerminationSource {
+    if (source != .natural) return source;
+    const deadline = deadline_ms orelse return .natural;
+    return if (now_ms >= deadline) .timed_out else .natural;
+}
+
+const TerminationProtocol = enum {
+    process_group,
+    foreground_supervisor,
+};
+
+const TerminationIntent = enum {
+    cooperative,
+    force,
+};
+
+fn pending_termination_source(
+    protocol: TerminationProtocol,
+    cancel_requested: bool,
+    deadline_ms: ?i64,
+    now_ms: i64,
+) TerminationSource {
+    if (protocol == .foreground_supervisor) {
+        if (foreground_supervisor_fallback_deadline_ms(deadline_ms)) |fallback_deadline_ms| {
+            if (now_ms >= fallback_deadline_ms) return .timed_out;
+        }
+    }
+    if (cancel_requested) return .cancelled;
+    const deadline = deadline_ms orelse return .natural;
+    return if (now_ms >= deadline) .timed_out else .natural;
+}
+
+const TerminationSignalPlan = struct {
+    scope: enum { process_group, supervisor },
+    signal: std.posix.SIG,
+};
+
+fn terminationSignalPlan(
+    protocol: TerminationProtocol,
+    intent: TerminationIntent,
+) TerminationSignalPlan {
+    return switch (protocol) {
+        .process_group => .{
+            .scope = .process_group,
+            .signal = if (intent == .force) std.posix.SIG.KILL else std.posix.SIG.TERM,
+        },
+        .foreground_supervisor => switch (intent) {
+            .cooperative => .{
+                .scope = .process_group,
+                .signal = std.posix.SIG.TERM,
+            },
+            .force => .{
+                .scope = .supervisor,
+                .signal = foreground_session_force_signal,
+            },
+        },
+    };
+}
+
+const OutputChunkEmitter = struct {
+    stdout_pending: std.ArrayList(u8) = .empty,
+    stderr_pending: std.ArrayList(u8) = .empty,
+    presentation_suppressed: bool = false,
+
+    fn deinit(self: *@This(), arena: Allocator) void {
+        self.stdout_pending.deinit(arena);
+        self.stderr_pending.deinit(arena);
+    }
+
+    fn append(
+        self: *@This(),
+        arena: Allocator,
+        output: *OutputCollector,
+        stream: CommandOutputStream,
+        bytes: []const u8,
+        cfg: Config,
+    ) !void {
+        try output.append(stream, bytes);
+        try emitAcceptedOutputChunk(cfg, stream, bytes);
+        self.emitPending(arena, self.pendingFor(stream), stream, bytes, cfg, false);
+    }
+
+    fn flush(self: *@This(), arena: Allocator, cfg: Config) void {
+        self.emitPending(arena, &self.stdout_pending, .stdout, "", cfg, true);
+        self.emitPending(arena, &self.stderr_pending, .stderr, "", cfg, true);
+    }
+
+    fn pendingFor(self: *@This(), stream: CommandOutputStream) *std.ArrayList(u8) {
+        return switch (stream) {
+            .stdout => &self.stdout_pending,
+            .stderr => &self.stderr_pending,
+        };
+    }
+
+    fn emitPending(
+        self: *@This(),
+        arena: Allocator,
+        pending: *std.ArrayList(u8),
+        stream: CommandOutputStream,
+        new_bytes: []const u8,
+        cfg: Config,
+        flush_remainder: bool,
+    ) void {
+        if (self.presentation_suppressed) return;
+        const ctx = cfg.output_chunk_ctx orelse return;
+        const callback = cfg.on_output_chunk orelse return;
+        if (new_bytes.len > 0) pending.appendSlice(arena, new_bytes) catch |err| {
+            self.suppressPresentation(err, cfg.telemetry_ctx);
+            return;
+        };
+
+        while (std.mem.findScalar(u8, pending.items, '\n')) |newline_index| {
+            const line = pending.items[0 .. newline_index + 1];
+            emitOutputChunk(ctx, callback, cfg.output_chunk_lifecycle_id, stream, line, cfg.callback_projection) catch |err| {
+                self.suppressPresentation(err, cfg.telemetry_ctx);
+                return;
+            };
+
+            const remaining = pending.items.len - (newline_index + 1);
+            std.mem.copyForwards(u8, pending.items[0..remaining], pending.items[newline_index + 1 ..]);
+            pending.items.len = remaining;
+        }
+
+        if (!flush_remainder and pending.items.len >= pending_output_flush_bytes) {
+            emitOutputChunk(ctx, callback, cfg.output_chunk_lifecycle_id, stream, pending.items, cfg.callback_projection) catch |err| {
+                self.suppressPresentation(err, cfg.telemetry_ctx);
+                return;
+            };
+            pending.clearRetainingCapacity();
+        }
+
+        if (flush_remainder and pending.items.len > 0) {
+            emitOutputChunk(ctx, callback, cfg.output_chunk_lifecycle_id, stream, pending.items, cfg.callback_projection) catch |err| {
+                self.suppressPresentation(err, cfg.telemetry_ctx);
+                return;
+            };
+            pending.clearRetainingCapacity();
+        }
+    }
+
+    fn suppressPresentation(self: *@This(), err: anyerror, telemetry_ctx: telemetry.Context) void {
+        telemetry.log(.warn, "core", telemetry_ctx, "command output presentation suppressed err={s}", .{@errorName(err)});
+        self.presentation_suppressed = true;
+        self.stdout_pending.clearRetainingCapacity();
+        self.stderr_pending.clearRetainingCapacity();
+    }
+};
+
+const ForegroundLaunchFailureProbe = struct {
+    const Status = enum {
+        matching,
+        passthrough,
+        failed,
+    };
+
+    expected: []const u8,
+    status: Status = .matching,
+    pending: [foreground_session_replace_failure_marker_bytes]u8 = undefined,
+    pending_len: usize = 0,
+    error_name: [foreground_session_replace_error_name_bytes]u8 = undefined,
+    error_name_len: usize = 0,
+    error_name_done: bool = false,
+    error_name_invalid: bool = false,
+    replacement_error: ?std.process.ReplaceError = null,
+
+    fn init(expected: []const u8) @This() {
+        std.debug.assert(expected.len <= foreground_session_replace_failure_marker_bytes);
+        return .{ .expected = expected };
+    }
+
+    fn append(
+        self: *@This(),
+        arena: Allocator,
+        emitter: *OutputChunkEmitter,
+        output: *OutputCollector,
+        bytes: []const u8,
+        cfg: Config,
+    ) !void {
+        switch (self.status) {
+            .passthrough => return emitter.append(
+                arena,
+                output,
+                .stderr,
+                bytes,
+                cfg,
+            ),
+            .failed => return self.appendErrorName(bytes),
+            .matching => {},
+        }
+
+        var index: usize = 0;
+        while (index < bytes.len) : (index += 1) {
+            self.pending[self.pending_len] = bytes[index];
+            self.pending_len += 1;
+
+            if (!std.mem.eql(
+                u8,
+                self.pending[0..self.pending_len],
+                self.expected[0..self.pending_len],
+            )) {
+                self.status = .passthrough;
+                try emitter.append(
+                    arena,
+                    output,
+                    .stderr,
+                    self.pending[0..self.pending_len],
+                    cfg,
+                );
+                if (index + 1 < bytes.len) {
+                    try emitter.append(
+                        arena,
+                        output,
+                        .stderr,
+                        bytes[index + 1 ..],
+                        cfg,
+                    );
+                }
+                return;
+            }
+            if (self.pending_len == self.expected.len) {
+                self.status = .failed;
+                if (index + 1 < bytes.len) {
+                    self.appendErrorName(bytes[index + 1 ..]);
+                }
+                return;
+            }
+        }
+    }
+
+    fn appendErrorName(self: *@This(), bytes: []const u8) void {
+        if (self.error_name_done) return;
+        for (bytes) |byte| {
+            if (byte == '\n') {
+                self.error_name_done = true;
+                if (!self.error_name_invalid) {
+                    self.replacement_error = parseReplaceError(self.error_name[0..self.error_name_len]);
+                }
+                return;
+            }
+            if (self.error_name_len == self.error_name.len) {
+                self.error_name_invalid = true;
+                continue;
+            }
+            self.error_name[self.error_name_len] = byte;
+            self.error_name_len += 1;
+        }
+    }
+
+    fn flush(
+        self: *@This(),
+        arena: Allocator,
+        emitter: *OutputChunkEmitter,
+        output: *OutputCollector,
+        cfg: Config,
+    ) !void {
+        if (self.status != .matching or self.pending_len == 0) return;
+        self.status = .passthrough;
+        try emitter.append(
+            arena,
+            output,
+            .stderr,
+            self.pending[0..self.pending_len],
+            cfg,
+        );
+    }
+};
+
+fn parseReplaceError(name: []const u8) ?std.process.ReplaceError {
+    inline for (std.meta.fields(std.process.ReplaceError)) |field| {
+        if (std.mem.eql(u8, name, field.name)) {
+            return @field(std.process.ReplaceError, field.name);
+        }
+    }
+    return null;
+}
+
+const ProcessObserver = struct {
+    telemetry_ctx: telemetry.Context,
+    waiter: ChildWaiter,
+    process_id: std.process.Child.Id,
+    stdout: std.Io.File,
+    stderr: std.Io.File,
+    detached_pipes: bool = false,
+
+    fn init(child: *std.process.Child, telemetry_ctx: telemetry.Context) !ProcessObserver {
+        const process_id = child.id orelse return error.SpawnFailed;
+        const stdout = child.stdout orelse return error.SpawnFailed;
+        const stderr = child.stderr orelse return error.SpawnFailed;
+        const detached_pipes = comptime builtin.os.tag != .windows and
+            builtin.os.tag != .wasi;
+        if (detached_pipes) {
+            child.stdout = null;
+            child.stderr = null;
+        }
+        return .{
+            .telemetry_ctx = telemetry_ctx,
+            .waiter = ChildWaiter.init(child),
+            .process_id = process_id,
+            .stdout = stdout,
+            .stderr = stderr,
+            .detached_pipes = detached_pipes,
+        };
+    }
+
+    fn deinit(self: *ProcessObserver) void {
+        if (self.detached_pipes) {
+            self.stdout.close(self.waiter.io);
+            self.stderr.close(self.waiter.io);
+        }
+        self.* = undefined;
+    }
+
+    fn start(self: *ProcessObserver) !void {
+        if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return;
+        try self.waiter.start();
+    }
+
+    fn observe(self: *ProcessObserver) ?command_contract.CommandStatus {
+        if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return null;
+        if (!self.waiter.isReady()) return null;
+        const term = self.waiter.awaitReady() catch |err| {
+            return self.indeterminateStatus(err);
+        };
+        return self.statusFromTerm(term);
+    }
+
+    fn awaitTermination(
+        self: *ProcessObserver,
+        source: TerminationSource,
+    ) !command_contract.CommandStatus {
+        if (comptime builtin.os.tag != .windows and builtin.os.tag != .wasi) {
+            self.waiter.awaitDiscard();
+            return self.observe().?;
+        }
+        const term = self.waiter.child.wait(self.waiter.io) catch |err| {
+            return switch (source) {
+                .natural => blk: {
+                    break :blk self.indeterminateStatus(err);
+                },
+                .cancelled, .timed_out => mapTerminationError(
+                    source,
+                    null,
+                    "process wait",
+                    err,
+                    self.telemetry_ctx,
+                ),
+            };
+        };
+        return self.statusFromTerm(term);
+    }
+
+    fn statusFromTerm(
+        self: *const ProcessObserver,
+        term: std.process.Child.Term,
+    ) command_contract.CommandStatus {
+        if (test_config.get().command_test_indeterminate_after_exit orelse false) {
+            telemetry.log(.err, "core", self.telemetry_ctx, "command termination became indeterminate reason=injected_after_exit", .{});
+            return .indeterminate;
+        }
+        const status = commandStatusFromTerm(term);
+        switch (status) {
+            .indeterminate => telemetry.log(.err, "core", self.telemetry_ctx, "command termination became indeterminate boundary=child_term term={s}", .{@tagName(std.meta.activeTag(term))}),
+            .exit_code, .signal, .finished => {},
+        }
+        return status;
+    }
+
+    fn indeterminateStatus(
+        self: *const ProcessObserver,
+        err: anyerror,
+    ) command_contract.CommandStatus {
+        telemetry.log(.err, "core", self.telemetry_ctx, "command termination became indeterminate boundary=process_wait err={s}", .{@errorName(err)});
+        return .indeterminate;
+    }
+
+    fn signal(
+        self: *ProcessObserver,
+        process_group_id: ?std.posix.pid_t,
+        protocol: TerminationProtocol,
+        intent: TerminationIntent,
+    ) !void {
+        if (builtin.os.tag == .windows or builtin.os.tag == .wasi) {
+            self.waiter.child.kill(self.waiter.io);
+            return;
+        }
+        const target_pid = process_group_id orelse self.process_id;
+        const plan = terminationSignalPlan(protocol, intent);
+        return switch (plan.scope) {
+            .process_group => signalProcessGroup(target_pid, plan.signal),
+            .supervisor => signalProcess(target_pid, plan.signal),
+        };
+    }
+
+    fn abort(self: *ProcessObserver, process_group_id: ?std.posix.pid_t) void {
+        if (builtin.os.tag == .windows or builtin.os.tag == .wasi) {
+            cleanupChild(self.waiter.child);
+            return;
+        }
+        if (self.waiter.isReady()) {
+            self.waiter.awaitDiscard();
+            return;
+        }
+        const pid = process_group_id orelse self.process_id;
+        signalProcessGroup(pid, std.posix.SIG.KILL) catch |err| {
+            telemetry.log(.warn, "core", self.telemetry_ctx, "command observer cleanup kill failed err={s}", .{@errorName(err)});
+        };
+        self.waiter.awaitDiscard();
+    }
+};
+
+fn termination_settle_expired(
+    signal_started_ms: ?i64,
+    force_kill_sent: bool,
+    now_ms: i64,
+) bool {
+    const started_ms = signal_started_ms orelse return false;
+    return force_kill_sent and
+        now_ms >= started_ms and
+        now_ms - started_ms >= termination_settle_timeout_ms;
+}
+
+fn collectOutput(
+    arena: Allocator,
+    observer: *ProcessObserver,
+    output: *OutputCollector,
+    cfg: Config,
+    source: *TerminationSource,
+    launch_failure_probe: ?*ForegroundLaunchFailureProbe,
+    process_group_id: ?std.posix.pid_t,
+    termination_protocol: TerminationProtocol,
+    leader_status: *?command_contract.CommandStatus,
+) !CollectedOutput {
+    const zio = io_mod.getIo();
+    var multi_reader_buffer: std.Io.File.MultiReader.Buffer(2) = undefined;
+    var multi_reader: std.Io.File.MultiReader = undefined;
+    multi_reader.init(arena, zio, multi_reader_buffer.toStreams(), &.{ observer.stdout, observer.stderr });
+    defer multi_reader.deinit();
+
+    const stdout_r = multi_reader.reader(0);
+    const stderr_r = multi_reader.reader(1);
+
+    var emitter: OutputChunkEmitter = .{};
+    defer emitter.deinit(arena);
+
+    const started_ms = ExecutionControl.init(cfg).started_ms;
+    var signal_started_ms: ?i64 = null;
+    var force_kill_sent = false;
+    var streams_finished = false;
+    var output_incomplete = false;
+
+    while (true) {
+        try updateTerminationSignal(
+            observer,
+            process_group_id,
+            termination_protocol,
+            cfg,
+            started_ms,
+            source,
+            &signal_started_ms,
+            &force_kill_sent,
+        );
+        if (leader_status.* == null) {
+            if (observer.observe()) |status| {
+                leader_status.* = status;
+                if (comptime builtin.os.tag != .windows and builtin.os.tag != .wasi) {
+                    if (process_group_id) |pid| {
+                        if (source.* == .natural) {
+                            terminateRemainingProcessGroup(pid);
+                            telemetry.log(.info, "core", cfg.telemetry_ctx, "captured command leader completed; remaining process group terminated", .{});
+                        } else {
+                            telemetry.log(.info, "core", cfg.telemetry_ctx, "captured command leader completed during {s}; termination cleanup continuing", .{@tagName(source.*)});
+                        }
+                    }
+                }
+            }
+        }
+
+        const now_ms = io_mod.milliTimestamp();
+        if (termination_settle_expired(
+            signal_started_ms,
+            force_kill_sent,
+            now_ms,
+        )) {
+            telemetry.log(.err, "core", cfg.telemetry_ctx, "command termination settlement expired boundary=post_force source={s} wait_ready={s}", .{ @tagName(source.*), if (observer.waiter.isReady()) "true" else "false" });
+            recordOutputDrainFailure(
+                &output_incomplete,
+                "termination_settle_deadline",
+                error.Timeout,
+                cfg.telemetry_ctx,
+            );
+            break;
+        }
+
+        if (streams_finished) {
+            if (source.* == .natural or
+                signal_started_ms == null or
+                force_kill_sent or
+                !remainingProcessGroupAlive(process_group_id))
+            {
+                break;
+            }
+            try io_mod.sleep(10 * std.time.ns_per_ms);
+            continue;
+        }
+
+        const keep_reading = if (multi_reader.fill(4096, .{ .duration = .{ .raw = .{ .nanoseconds = capture_stop_poll_ms * std.time.ns_per_ms }, .clock = .awake } }))
+            true
+        else |err| switch (err) {
+            error.EndOfStream => false,
+            error.Timeout => true,
+            else => |e| blk: {
+                if (source.* != .natural or cancelRequested(cfg.cancel_flag)) return e;
+                recordOutputDrainFailure(
+                    &output_incomplete,
+                    "reader_coordination",
+                    e,
+                    cfg.telemetry_ctx,
+                );
+                break :blk false;
+            },
+        };
+
+        const stdout_buf = stdout_r.buffered();
+        const stderr_buf = stderr_r.buffered();
+        if (stdout_buf.len > 0) {
+            try emitter.append(arena, output, .stdout, stdout_buf, cfg);
+            stdout_r.tossBuffered();
+        }
+        if (stderr_buf.len > 0) {
+            if (launch_failure_probe) |probe| {
+                try probe.append(arena, &emitter, output, stderr_buf, cfg);
+            } else {
+                try emitter.append(arena, output, .stderr, stderr_buf, cfg);
+            }
+            stderr_r.tossBuffered();
+        }
+        if (emitter.presentation_suppressed and cancelRequested(cfg.cancel_flag)) {
+            return error.Cancelled;
+        }
+        if (source.* == .natural) {
+            recordMultiReaderFailure(&multi_reader, &output_incomplete, cfg.telemetry_ctx);
+            if (output_incomplete) break;
+        }
+
+        if (!keep_reading) {
+            streams_finished = true;
+            if (source.* == .natural or
+                signal_started_ms == null or
+                force_kill_sent or
+                !remainingProcessGroupAlive(process_group_id))
+            {
+                break;
+            }
+        }
+    }
+
+    if (launch_failure_probe) |probe| {
+        try probe.flush(arena, &emitter, output, cfg);
+    }
+    emitter.flush(arena, cfg);
+    if (source.* == .natural) {
+        recordMultiReaderFailure(&multi_reader, &output_incomplete, cfg.telemetry_ctx);
+    }
+    return .{
+        .source = source.*,
+        .output_incomplete = output_incomplete,
+    };
+}
+
+fn recordMultiReaderFailure(
+    multi_reader: *const std.Io.File.MultiReader,
+    output_incomplete: *bool,
+    telemetry_ctx: telemetry.Context,
+) void {
+    multi_reader.checkAnyError() catch |err| {
+        recordOutputDrainFailure(output_incomplete, "stream_read", err, telemetry_ctx);
+    };
+}
+
+fn recordOutputDrainFailure(
+    output_incomplete: *bool,
+    reason: []const u8,
+    err: anyerror,
+    telemetry_ctx: telemetry.Context,
+) void {
+    if (output_incomplete.*) return;
+    output_incomplete.* = true;
+    telemetry.log(.err, "core", telemetry_ctx, "command output drain incomplete reason={s} err={s}", .{ reason, @errorName(err) });
+}
+
+fn collectOutputForProcess(
+    arena: Allocator,
+    observer: *ProcessObserver,
+    output: *OutputCollector,
+    cfg: Config,
+    launch_failure_probe: ?*ForegroundLaunchFailureProbe,
+    process_group_id: ?std.posix.pid_t,
+    termination_protocol: TerminationProtocol,
+    leader_status: *?command_contract.CommandStatus,
+) !CollectedOutput {
+    var source: TerminationSource = .natural;
+    return collectOutput(
+        arena,
+        observer,
+        output,
+        cfg,
+        &source,
+        launch_failure_probe,
+        process_group_id,
+        termination_protocol,
+        leader_status,
+    ) catch |err|
+        return mapTerminationError(source, cfg.cancel_flag, "output collection", err, cfg.telemetry_ctx);
+}
+
+fn waitForCollectedProcess(
+    observer: *ProcessObserver,
+    source: TerminationSource,
+    process_group_id: ?std.posix.pid_t,
+    leader_status: ?command_contract.CommandStatus,
+) !command_contract.CommandStatus {
+    if (leader_status) |status| {
+        if (comptime builtin.os.tag != .windows and builtin.os.tag != .wasi) {
+            observer.waiter.awaitDiscard();
+        }
+        return status;
+    }
+    const status = try observer.awaitTermination(source);
+    if (comptime builtin.os.tag != .windows and builtin.os.tag != .wasi) {
+        if (process_group_id) |pid| {
+            terminateRemainingProcessGroup(pid);
+        }
+    }
+    return status;
+}
+
+const CollectedTermination = struct {
+    source: TerminationSource,
+    status: command_contract.CommandStatus,
+    output_incomplete: bool = false,
+};
+
+fn collectSpawnedProcess(
+    arena: Allocator,
+    child: *std.process.Child,
+    output: *OutputCollector,
+    cfg: Config,
+    launch_failure_probe: ?*ForegroundLaunchFailureProbe,
+    process_group_id: ?std.posix.pid_t,
+    termination_protocol: TerminationProtocol,
+) !CollectedTermination {
+    var observer = ProcessObserver.init(child, cfg.telemetry_ctx) catch |err| {
+        cleanupChild(child);
+        return err;
+    };
+    defer observer.deinit();
+    observer.start() catch |err| {
+        telemetry.log(.err, "core", cfg.telemetry_ctx, "command wait authority unavailable after spawn err={s}", .{@errorName(err)});
+        cleanupChild(child);
+        return .{
+            .source = .natural,
+            .status = .indeterminate,
+        };
+    };
+
+    var wait_pending = true;
+    defer if (wait_pending) observer.abort(process_group_id);
+
+    var leader_status: ?command_contract.CommandStatus = null;
+    const collected_output = try collectOutputForProcess(
+        arena,
+        &observer,
+        output,
+        cfg,
+        launch_failure_probe,
+        process_group_id,
+        termination_protocol,
+        &leader_status,
+    );
+    if (collected_output.output_incomplete and leader_status == null) {
+        telemetry.log(.err, "core", cfg.telemetry_ctx, "command output drain failed before process status; aborting command", .{});
+        observer.abort(process_group_id);
+        wait_pending = false;
+        return .{
+            .source = collected_output.source,
+            .status = .indeterminate,
+            .output_incomplete = true,
+        };
+    }
+    const status = try waitForCollectedProcess(
+        &observer,
+        collected_output.source,
+        process_group_id,
+        leader_status,
+    );
+    wait_pending = false;
+    var output_incomplete = collected_output.output_incomplete;
+    if (test_config.get().command_test_output_incomplete_after_exit orelse false) {
+        recordOutputDrainFailure(
+            &output_incomplete,
+            "injected_after_exit",
+            error.Unexpected,
+            cfg.telemetry_ctx,
+        );
+    }
+    return .{
+        .source = collected_output.source,
+        .status = status,
+        .output_incomplete = output_incomplete,
+    };
+}
+
+fn mapTerminationError(
+    source: TerminationSource,
+    cancel_flag: ?*std.atomic.Value(bool),
+    phase: []const u8,
+    err: anyerror,
+    telemetry_ctx: telemetry.Context,
+) anyerror {
+    const effective_source: TerminationSource = if (source == .natural and cancelRequested(cancel_flag))
+        .cancelled
+    else
+        source;
+    return switch (effective_source) {
+        .natural => err,
+        .cancelled => blk: {
+            telemetry.log(.err, "core", telemetry_ctx, "cancelled command {s} failed err={s}", .{ phase, @errorName(err) });
+            break :blk error.Cancelled;
+        },
+        .timed_out => blk: {
+            telemetry.log(.err, "core", telemetry_ctx, "timed out command {s} failed err={s}", .{ phase, @errorName(err) });
+            break :blk error.TimeoutExpired;
+        },
+    };
+}
+
+fn updateTerminationSignal(
+    observer: *ProcessObserver,
+    process_group_id: ?std.posix.pid_t,
+    termination_protocol: TerminationProtocol,
+    cfg: Config,
+    started_ms: i64,
+    source: *TerminationSource,
+    signal_started_ms: *?i64,
+    force_kill_sent: *bool,
+) !void {
+    return updateTerminationSignalAt(
+        observer,
+        process_group_id,
+        termination_protocol,
+        cfg,
+        started_ms,
+        source,
+        signal_started_ms,
+        force_kill_sent,
+        io_mod.milliTimestamp(),
+    );
+}
+
+fn updateTerminationSignalAt(
+    observer: *ProcessObserver,
+    process_group_id: ?std.posix.pid_t,
+    termination_protocol: TerminationProtocol,
+    cfg: Config,
+    started_ms: i64,
+    source: *TerminationSource,
+    signal_started_ms: *?i64,
+    force_kill_sent: *bool,
+    now_ms: i64,
+) !void {
+    if (signal_started_ms.* == null) {
+        const control = ExecutionControl{
+            .cancel_flag = cfg.cancel_flag,
+            .timeout_ms = cfg.timeout_ms,
+            .started_ms = started_ms,
+        };
+        source.* = pending_termination_source(
+            termination_protocol,
+            cancelRequested(cfg.cancel_flag),
+            control.deadlineMs(),
+            now_ms,
+        );
+        switch (source.*) {
+            .natural => {},
+            .cancelled => {
+                const force = cancelRequested(cfg.force_cancel_flag);
+                try observer.signal(
+                    process_group_id,
+                    termination_protocol,
+                    if (force) .force else .cooperative,
+                );
+                force_kill_sent.* = force;
+                telemetry.log(.info, "core", cfg.telemetry_ctx, "command termination requested source=cancelled force={s}", .{if (force) "true" else "false"});
+                signal_started_ms.* = now_ms;
+            },
+            .timed_out => {
+                try observer.signal(process_group_id, termination_protocol, .force);
+                force_kill_sent.* = true;
+                telemetry.log(.warn, "core", cfg.telemetry_ctx, "command termination requested source=timeout", .{});
+                signal_started_ms.* = now_ms;
+            },
+        }
+    }
+
+    if (signal_started_ms.*) |sent_ms| {
+        if (!force_kill_sent.*) {
+            // A force request (process exit) escalates a cooperative stop
+            // that is still inside its grace window.
+            const grace_expired = now_ms - sent_ms >= 800;
+            if (grace_expired or cancelRequested(cfg.force_cancel_flag)) {
+                try observer.signal(process_group_id, termination_protocol, .force);
+                telemetry.log(.warn, "core", cfg.telemetry_ctx, "command force-killed reason={s}", .{if (grace_expired) "termination_grace_expired" else "force_cancel"});
+                force_kill_sent.* = true;
+            }
+        }
+    }
+}
+
+fn emitOutputChunk(
+    ctx: *anyopaque,
+    callback: CommandOutputCallback,
+    lifecycle_id: ?types.ToolLifecycleId,
+    stream: CommandOutputStream,
+    chunk: []const u8,
+    projection: CallbackProjection,
+) !void {
+    if (chunk.len == 0) return;
+    if (projection == .model_safe and !text_utils.isModelSafeText(chunk)) return;
+    try callback(ctx, lifecycle_id, stream, chunk);
+}
+
+fn signalProcess(pid: std.posix.pid_t, signal: std.posix.SIG) !void {
+    std.posix.kill(pid, signal) catch |err| switch (err) {
+        error.ProcessNotFound => {},
+        else => return err,
+    };
+}
+
+fn signalProcessGroup(pid: std.posix.pid_t, signal: std.posix.SIG) !void {
+    return signalProcess(-pid, signal);
+}
+
+fn terminateRemainingProcessGroup(pid: std.posix.pid_t) void {
+    signalProcessGroup(pid, std.posix.SIG.KILL) catch |err| {
+        telemetry.log(.warn, "core", .{}, "remaining captured process group cleanup failed err={s}", .{@errorName(err)});
+    };
+}
+
+fn remainingProcessGroupAlive(process_group_id: ?std.posix.pid_t) bool {
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return false;
+    const pid = process_group_id orelse return false;
+    std.posix.kill(-pid, @enumFromInt(0)) catch |err| return switch (err) {
+        error.ProcessNotFound => false,
+        else => true,
+    };
+    return true;
+}
+
+fn cleanupChild(child: *std.process.Child) void {
+    if (child.id == null) {
+        closeChildPipes(child);
+        return;
+    }
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) {
+        child.kill(io_mod.getIo());
+        return;
+    }
+    const pid = child.id orelse return;
+    std.posix.kill(-pid, std.posix.SIG.KILL) catch |err| switch (err) {
+        error.ProcessNotFound => {},
+        else => telemetry.log(.warn, "core", .{}, "command cleanup kill failed err={s}", .{@errorName(err)}),
+    };
+    _ = child.wait(io_mod.getIo()) catch |err| {
+        telemetry.log(.warn, "core", .{}, "command cleanup wait failed err={s}", .{@errorName(err)});
+    };
+}
+
+fn closeChildPipes(child: *std.process.Child) void {
+    if (child.stdin) |input| {
+        input.close(io_mod.getIo());
+        child.stdin = null;
+    }
+    if (child.stdout) |output| {
+        output.close(io_mod.getIo());
+        child.stdout = null;
+    }
+    if (child.stderr) |output| {
+        output.close(io_mod.getIo());
+        child.stderr = null;
+    }
+}
+
+fn shellQuote(arena: Allocator, input: []const u8) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    defer mem_utils.deinitWriter(&out);
+    try out.writer.writeByte('\'');
+    for (input) |ch| {
+        if (ch == '\'') {
+            try out.writer.writeAll("'\\''");
+        } else {
+            try out.writer.writeByte(ch);
+        }
+    }
+    try out.writer.writeByte('\'');
+    return try out.toOwnedSlice();
+}
+
+test "Windows PowerShell captures Unicode and preserves native and script exit codes" {
+    try test_tier.requireSlow();
+    if (builtin.os.tag != .windows)
+        return test_tier.skip(.platform_unsupported, "requires Windows PowerShell");
+    var lease_home: test_env.LeaseHome = undefined;
+    try lease_home.install(std.testing.allocator);
+    defer lease_home.deinit(std.testing.allocator);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+    defer std.testing.allocator.free(cwd);
+    const environment = try shell_resolver.environment(std.testing.allocator, null, null);
+    defer std.testing.allocator.free(environment.user);
+    const cases = [_]struct { command: []const u8, exit_code: i64, output: []const u8 }{
+        .{ .command = "Write-Output '你好'", .exit_code = 0, .output = "你好" },
+        .{ .command = "cmd.exe /c exit 7", .exit_code = 7, .output = "exit_code=7" },
+        .{ .command = "exit 9", .exit_code = 9, .output = "exit_code=9" },
+        .{ .command = "Write-Error 'command failed'", .exit_code = 1, .output = "command failed" },
+    };
+    for (cases) |case| {
+        const result = try executeCommandInEnvironment(.{ .max_command_output_bytes = 4096 }, std.testing.allocator, case.command, cwd, environment);
+        defer std.testing.allocator.free(result.output);
+        try std.testing.expectEqual(@as(?i64, case.exit_code), result.command_result.?.exit_code);
+        try std.testing.expect(std.mem.find(u8, result.output, case.output) != null);
+    }
+    const legacy = try executeCommand(.{ .max_command_output_bytes = 4096 }, std.testing.allocator, "Write-Output 'legacy PowerShell'", cwd);
+    defer std.testing.allocator.free(legacy.output);
+    try std.testing.expectEqual(@as(?i64, 0), legacy.command_result.?.exit_code);
+    try std.testing.expect(std.mem.find(u8, legacy.output, "legacy PowerShell") != null);
+}
+
+test "command routes inherit the bound session map and honor explicit overrides" {
+    try test_tier.requireSlow();
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi)
+        return test_tier.skip(.platform_unsupported, "requires POSIX command routes");
+    var lease_home: test_env.LeaseHome = undefined;
+    try lease_home.install(std.testing.allocator);
+    defer lease_home.deinit(std.testing.allocator);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var first = try lease_home.environ.clone(alloc);
+    defer first.deinit();
+    try first.put("PATH", "/usr/bin:/bin");
+    try first.put("REIRIN_SESSION_COMMAND_TEST", "session-a");
+    var second = try first.clone(alloc);
+    defer second.deinit();
+    try second.put("REIRIN_SESSION_COMMAND_TEST", "session-b");
+    var scope = io_mod.bindEnvironment(&first);
+    defer scope.deinit();
+    const command = "printf '%s' \"$REIRIN_SESSION_COMMAND_TEST\"";
+
+    const inherited_shell = try executeCommand(.{ .max_command_output_bytes = 4096 }, alloc, command, lease_home.root);
+    try std.testing.expectEqual(@as(?i64, 0), inherited_shell.command_result.?.exit_code);
+    try std.testing.expect(std.mem.find(u8, inherited_shell.output, "session-a") != null);
+    const explicit_shell = try executeCommand(.{ .max_command_output_bytes = 4096, .environ_map = &second }, alloc, command, lease_home.root);
+    try std.testing.expect(std.mem.find(u8, explicit_shell.output, "session-b") != null);
+    const captured_shell = try executeCommandInEnvironment(.{ .max_command_output_bytes = 4096, .environ_map = &second }, alloc, command, lease_home.root, .{ .clean = "/bin/bash" });
+    try std.testing.expectEqual(@as(?i64, 0), captured_shell.command_result.?.exit_code);
+    try std.testing.expect(std.mem.find(u8, captured_shell.output, "session-b") != null);
+    try std.testing.expectEqualStrings("session-a", io_mod.getenv("REIRIN_SESSION_COMMAND_TEST").?);
+    try std.testing.expect(lease_home.environ.get("REIRIN_SESSION_COMMAND_TEST") == null);
+}
+test "authorized command executes exactly once" {
+    try test_tier.requireSlow();
+    var lease_home: test_env.LeaseHome = undefined;
+    try lease_home.install(std.testing.allocator);
+    defer lease_home.deinit(std.testing.allocator);
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(cwd);
+    const marker = try std.fs.path.join(alloc, &.{ cwd, "attempts" });
+    defer alloc.free(marker);
+    const quoted_marker = try shellQuote(alloc, marker);
+    defer alloc.free(quoted_marker);
+    const command = try std.fmt.allocPrint(alloc, "printf x >> {s}", .{quoted_marker});
+    defer alloc.free(command);
+
+    const result = try executeCommand(.{
+        .max_command_output_bytes = 4096,
+    }, alloc, command, cwd);
+    defer alloc.free(result.output);
+
+    const attempts = try test_env.readAbsoluteFile(alloc, marker, 16);
+    defer alloc.free(attempts);
+    try std.testing.expectEqualStrings("x", attempts);
+}
+
+fn spawnForegroundSessionBootstrapForTest(
+    workspace: []const u8,
+    target_script: []const u8,
+) !std.process.Child {
+    const product_path = try foregroundSessionExecutable(std.testing.allocator);
+    const argv = [_][]const u8{
+        product_path,
+        foreground_session_token,
+        "none",
+        workspace,
+        "/bin/sh",
+        "-c",
+        target_script,
+    };
+    return std.process.spawn(io_mod.getIo(), .{
+        .argv = &argv,
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .pipe,
+        .environ_map = io_mod.environMap(),
+        .cwd = .{ .path = workspace },
+    });
+}
+
+const foreground_session_test_nonce = "00000000000000000000000000000000";
+
+fn writeForegroundSessionFrameForTest(
+    output: std.Io.File,
+    release: u8,
+    script: []const u8,
+) !void {
+    var script_length: [foreground_session_script_length_bytes]u8 = undefined;
+    std.mem.writeInt(u64, &script_length, @intCast(script.len), .little);
+    try output.writeStreamingAll(io_mod.getIo(), foreground_session_test_nonce);
+    try output.writeStreamingAll(io_mod.getIo(), &.{release});
+    try output.writeStreamingAll(io_mod.getIo(), &script_length);
+    try output.writeStreamingAll(io_mod.getIo(), script);
+}
+
+fn expectForegroundSessionReadyForTest(child: *std.process.Child) !void {
+    const ready_read = child.stderr orelse return error.TestUnexpectedResult;
+    var ready: [1]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 1), try std.posix.read(ready_read.handle, &ready));
+    try std.testing.expectEqual(foreground_session_ready_byte, ready[0]);
+}
+
+fn expectReadyByteForTest(file: std.Io.File) !void {
+    var poll_fds = [_]std.posix.pollfd{.{
+        .fd = file.handle,
+        .events = std.posix.POLL.IN,
+        .revents = 0,
+    }};
+    try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&poll_fds, 3000));
+    var ready: [1]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 1), try std.posix.read(file.handle, &ready));
+    try std.testing.expectEqual(@as(u8, 'R'), ready[0]);
+}
+
+fn expectChildExitCodeForTest(child: *std.process.Child, expected: u8) !void {
+    switch (try child.wait(io_mod.getIo())) {
+        .exited => |code| try std.testing.expectEqual(expected, code),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+fn expectRejectedForegroundSessionReleaseForTest(release: ?u8) !void {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer mem_utils.free(alloc, workspace);
+    const marker_path = try std.fs.path.join(alloc, &.{ workspace, "rejected-release-target.txt" });
+    defer mem_utils.free(alloc, marker_path);
+    const quoted_marker = try shellQuote(alloc, marker_path);
+    defer mem_utils.free(alloc, quoted_marker);
+    const target_script = try std.fmt.allocPrint(alloc, "printf unexpected > {s}", .{quoted_marker});
+    defer mem_utils.free(alloc, target_script);
+
+    var child = try spawnForegroundSessionBootstrapForTest(workspace, target_script);
+    defer child.kill(io_mod.getIo());
+    try expectForegroundSessionReadyForTest(&child);
+
+    var release_write = child.stdin orelse return error.TestUnexpectedResult;
+    child.stdin = null;
+    if (release) |byte| {
+        try writeForegroundSessionFrameForTest(release_write, byte, "");
+    }
+    release_write.close(io_mod.getIo());
+
+    try expectChildExitCodeForTest(&child, 1);
+    try std.testing.expect(!absoluteFileExists(marker_path));
+}
+
+fn spawnUnreadyForegroundSessionChildForTest(argv: []const []const u8) !std.process.Child {
+    return std.process.spawn(io_mod.getIo(), .{
+        .argv = argv,
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .pipe,
+    });
+}
+
+fn expectReapedChildForTest(child: *std.process.Child, pid: std.posix.pid_t) !void {
+    try std.testing.expect(child.id == null);
+    try std.testing.expectError(error.ProcessNotFound, std.posix.kill(pid, @enumFromInt(0)));
+}
+
+test "foreground session isolates the target and keeps protocol bytes out of captured output" {
+    try test_tier.requireSlow();
+    var lease_home: test_env.LeaseHome = undefined;
+    try lease_home.install(std.testing.allocator);
+    defer lease_home.deinit(std.testing.allocator);
+    if (comptime !supports_foreground_session)
+        return test_tier.skip(.platform_unsupported, "requires foreground sessions");
+
+    const stdout_text = "stdout-bytes";
+    const stderr_text = "stderr-bytes";
+    // Exit status 0 proves the target is neither group nor session leader and
+    // runs inside the supervisor's session.
+    const command = "printf 'stdout-bytes'; printf 'stderr-bytes' >&2; " ++
+        "exec python3 -c 'import os,sys; " ++
+        "pid=os.getpid(); pgid=os.getpgid(0); sid=os.getsid(0); " ++
+        "sys.exit(0 if pid != pgid and pgid == sid else 1)'";
+    const result = try executeCommand(.{
+        .max_command_output_bytes = 4096,
+    }, std.testing.allocator, command, lease_home.root);
+    defer std.testing.allocator.free(result.output);
+
+    const foreground = result.command_result.?;
+    try std.testing.expectEqual(@as(?i64, 0), foreground.exit_code);
+    try std.testing.expectEqual(stdout_text.len, foreground.stdout_bytes);
+    try std.testing.expectEqual(stderr_text.len, foreground.stderr_bytes);
+    try std.testing.expect(std.mem.findScalar(u8, result.output, foreground_session_ready_byte) == null);
+    try std.testing.expect(std.mem.findScalar(u8, result.output, foreground_session_release_byte) == null);
+    try std.testing.expect(std.mem.find(u8, result.output, foreground_session_replace_failure_prefix) == null);
+    try std.testing.expect(std.mem.find(u8, result.output, stdout_text) != null);
+    try std.testing.expect(std.mem.find(u8, result.output, stderr_text) != null);
+}
+
+test "foreground session bootstrap waits for release before executing target" {
+    try test_tier.requireSlow();
+    var lease_home: test_env.LeaseHome = undefined;
+    try lease_home.install(std.testing.allocator);
+    defer lease_home.deinit(std.testing.allocator);
+    if (comptime !supports_foreground_session)
+        return test_tier.skip(.platform_unsupported, "requires foreground sessions");
+
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    const marker_path = try std.fs.path.join(alloc, &.{ workspace, "released-target.txt" });
+    defer alloc.free(marker_path);
+    const quoted_marker = try shellQuote(alloc, marker_path);
+    defer alloc.free(quoted_marker);
+    const target_script = try std.fmt.allocPrint(alloc, "printf released > {s}", .{quoted_marker});
+    defer alloc.free(target_script);
+    var child = try spawnForegroundSessionBootstrapForTest(workspace, target_script);
+    defer child.kill(io_mod.getIo());
+
+    try expectForegroundSessionReadyForTest(&child);
+    try std.testing.expect(!absoluteFileExists(marker_path));
+
+    var release_write = child.stdin orelse return error.TestUnexpectedResult;
+    child.stdin = null;
+    defer release_write.close(io_mod.getIo());
+    try writeForegroundSessionFrameForTest(
+        release_write,
+        foreground_session_release_byte,
+        "",
+    );
+
+    try expectChildExitCodeForTest(&child, 0);
+    const marker = try test_env.readAbsoluteFile(alloc, marker_path, 32);
+    defer alloc.free(marker);
+    try std.testing.expectEqualStrings("released", marker);
+}
+
+test "foreground session owner loss kills the target and descendant before delayed effects" {
+    try test_tier.requireSlow();
+    var lease_home: test_env.LeaseHome = undefined;
+    try lease_home.install(std.testing.allocator);
+    defer lease_home.deinit(std.testing.allocator);
+    if (comptime !supports_foreground_session)
+        return test_tier.skip(.platform_unsupported, "requires foreground sessions");
+
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    const pids_path = try std.fs.path.join(alloc, &.{ workspace, "owner-loss.pids" });
+    defer alloc.free(pids_path);
+    const effect_path = try std.fs.path.join(alloc, &.{ workspace, "owner-loss.finished" });
+    defer alloc.free(effect_path);
+    const quoted_pids = try shellQuote(alloc, pids_path);
+    defer alloc.free(quoted_pids);
+    const quoted_effect = try shellQuote(alloc, effect_path);
+    defer alloc.free(quoted_effect);
+    // Publish readiness on stdout only after the complete PID record is closed.
+    const target_script = try std.fmt.allocPrint(
+        alloc,
+        "sleep 30 & child=$!; printf '%s %s' \"$$\" \"$child\" > {s}; printf R; wait; printf FINISHED > {s}",
+        .{ quoted_pids, quoted_effect },
+    );
+    defer alloc.free(target_script);
+
+    var child = try spawnForegroundSessionBootstrapForTest(workspace, target_script);
+    defer child.kill(io_mod.getIo());
+    try expectForegroundSessionReadyForTest(&child);
+
+    const owner_write = child.stdin orelse return error.TestUnexpectedResult;
+    child.stdin = null;
+    var owner_open = true;
+    errdefer if (owner_open) {
+        owner_write.close(io_mod.getIo());
+        _ = child.wait(io_mod.getIo()) catch {};
+    };
+    try writeForegroundSessionFrameForTest(
+        owner_write,
+        foreground_session_release_byte,
+        "",
+    );
+
+    const ready_read = child.stdout orelse return error.TestUnexpectedResult;
+    try expectReadyByteForTest(ready_read);
+    const pids_text = try test_env.readAbsoluteFile(alloc, pids_path, 128);
+    defer alloc.free(pids_text);
+    var pids = std.mem.tokenizeAny(u8, pids_text, " \r\n\t");
+    const target_pid = try std.fmt.parseInt(std.posix.pid_t, pids.next() orelse return error.TestUnexpectedResult, 10);
+    const descendant_pid = try std.fmt.parseInt(std.posix.pid_t, pids.next() orelse return error.TestUnexpectedResult, 10);
+    try std.testing.expect(pids.next() == null);
+    defer signalProcess(target_pid, std.posix.SIG.KILL) catch {};
+    defer signalProcess(descendant_pid, std.posix.SIG.KILL) catch {};
+
+    owner_write.close(io_mod.getIo());
+    owner_open = false;
+    _ = try child.wait(io_mod.getIo());
+    try expectProcessGone(target_pid);
+    try expectProcessGone(descendant_pid);
+    try std.testing.expect(!absoluteFileExists(effect_path));
+}
+
+test "foreground session bootstrap rejects EOF and invalid release without executing target" {
+    try test_tier.requireSlow();
+    var lease_home: test_env.LeaseHome = undefined;
+    try lease_home.install(std.testing.allocator);
+    defer lease_home.deinit(std.testing.allocator);
+    if (comptime !supports_foreground_session)
+        return test_tier.skip(.platform_unsupported, "requires foreground sessions");
+    for ([_]?u8{ null, 0xff }) |release| {
+        try expectRejectedForegroundSessionReleaseForTest(release);
+    }
+}
+
+test "target replacement marker prefix remains ordinary stderr" {
+    try test_tier.requireSlow();
+    var lease_home: test_env.LeaseHome = undefined;
+    try lease_home.install(std.testing.allocator);
+    defer lease_home.deinit(std.testing.allocator);
+    if (comptime !supports_foreground_session)
+        return test_tier.skip(.platform_unsupported, "requires foreground sessions");
+
+    const stderr_text = foreground_session_replace_failure_prefix ++ "target-data\n";
+    const result = try executeCommand(.{
+        .max_command_output_bytes = 4096,
+    }, std.testing.allocator, "printf '\\000REIRIN_FOREGROUND_EXEC_FAILED:target-data\\n' >&2; exit 125", lease_home.root);
+    defer std.testing.allocator.free(result.output);
+
+    const foreground = result.command_result.?;
+    try std.testing.expectEqual(@as(?i64, 125), foreground.exit_code);
+    try std.testing.expectEqual(@as(usize, 0), foreground.stdout_bytes);
+    try std.testing.expectEqual(stderr_text.len, foreground.stderr_bytes);
+    try std.testing.expect(std.mem.find(u8, result.output, stderr_text) != null);
+}
+
+test "target cannot recover replacement nonce from supervisor" {
+    try test_tier.requireSlow();
+    var lease_home: test_env.LeaseHome = undefined;
+    try lease_home.install(std.testing.allocator);
+    defer lease_home.deinit(std.testing.allocator);
+    if (builtin.os.tag != .macos and builtin.os.tag != .linux)
+        return test_tier.skip(.platform_unsupported, "requires Linux procfs or macOS ps");
+
+    const token_probe = if (builtin.os.tag == .linux)
+        "tr '\\000' '\\n' < /proc/$PPID/cmdline | grep -E '^[0-9a-f]{32}$' | head -1"
+    else
+        "ps -ww -p $PPID -o command= | grep -Eo '[0-9a-f]{32}' | head -1";
+    const command = try std.fmt.allocPrint(
+        std.testing.allocator,
+        "token=$({s}); printf '\\000REIRIN_FOREGROUND_EXEC_FAILED:%s:FileNotFound\\n' \"$token\" >&2; exit 125",
+        .{token_probe},
+    );
+    defer std.testing.allocator.free(command);
+    const result = try executeCommand(.{
+        .max_command_output_bytes = 4096,
+    }, std.testing.allocator, command, lease_home.root);
+    defer std.testing.allocator.free(result.output);
+
+    const foreground = result.command_result.?;
+    try std.testing.expectEqual(@as(?i64, 125), foreground.exit_code);
+    try std.testing.expect(std.mem.find(
+        u8,
+        result.output,
+        foreground_session_replace_failure_prefix,
+    ) != null);
+    try std.testing.expect(std.mem.find(u8, result.output, "FileNotFound") != null);
+}
+
+const ReadinessClockForTest = struct {
+    samples: []const i64,
+    reads: usize = 0,
+
+    fn nowMs(self: *@This()) i64 {
+        const index = @min(self.reads, self.samples.len - 1);
+        self.reads += 1;
+        return self.samples[index];
+    }
+};
+
+test "foreground session readiness failures kill and reap the helper" {
+    try test_tier.requireSlow();
+    if (comptime !supports_foreground_session)
+        return test_tier.skip(.platform_unsupported, "requires foreground sessions");
+
+    const cases = [_]struct {
+        script: []const u8 = "exec /bin/sleep 30",
+        cancel: bool = false,
+        timeout_ms: ?usize = null,
+        times: []const i64 = &.{ 0, 0 },
+        expected: anyerror,
+    }{
+        .{ .script = "printf X >&2; exec /bin/sleep 30", .expected = error.InvalidForegroundSessionReady },
+        .{ .script = "exec 2>&-; exec /bin/sleep 30", .expected = error.ForegroundSessionSetupFailed },
+        .{ .cancel = true, .expected = error.CancelledBeforeExecution },
+        .{ .timeout_ms = 1, .times = &.{ 0, 1 }, .expected = error.TimeoutExpired },
+        .{ .times = &.{ 0, foreground_session_setup_timeout_ms - 1, foreground_session_setup_timeout_ms }, .expected = error.ForegroundSessionSetupTimedOut },
+    };
+    for (cases) |case| {
+        var child = try spawnUnreadyForegroundSessionChildForTest(&.{ "/bin/sh", "-c", case.script });
+        defer child.kill(io_mod.getIo());
+        const pid = child.id orelse return error.TestUnexpectedResult;
+        var cancel = std.atomic.Value(bool).init(case.cancel);
+        var clock = ReadinessClockForTest{ .samples = case.times };
+        try std.testing.expectError(case.expected, waitForForegroundSessionReadyWithClock(&child, .{
+            .max_command_output_bytes = 1024,
+            .cancel_flag = &cancel,
+            .timeout_ms = case.timeout_ms,
+            .timeout_started_ms = 0,
+        }, &clock));
+        // The ceiling case must pass the last millisecond before timing out.
+        try std.testing.expect(clock.reads >= case.times.len);
+        cleanupForegroundSessionChild(&child, .pre_ready);
+        try expectReapedChildForTest(&child, pid);
+    }
+}
+
+test "detached session preserves replacement failure with a zero output budget" {
+    try test_tier.requireSlow();
+    var lease_home: test_env.LeaseHome = undefined;
+    try lease_home.install(std.testing.allocator);
+    defer lease_home.deinit(std.testing.allocator);
+    if (comptime !supports_foreground_session)
+        return test_tier.skip(.platform_unsupported, "requires foreground sessions");
+
+    var scratch_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer scratch_state.deinit();
+    const argv = [_][]const u8{"/definitely/missing/reirin-command-target"};
+
+    try std.testing.expectError(
+        error.FileNotFound,
+        executeProcessWithDetachedSession(
+            scratch_state.allocator(),
+            .{
+                .max_command_output_bytes = 0,
+            },
+            &argv,
+            lease_home.root,
+            "",
+        ),
+    );
+}
+
+test "raw process execution transports long scripts without exposing stdin" {
+    try test_tier.requireSlow();
+    var lease_home: test_env.LeaseHome = undefined;
+    try lease_home.install(std.testing.allocator);
+    defer lease_home.deinit(std.testing.allocator);
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi)
+        return test_tier.skip(.platform_unsupported, "requires POSIX script input");
+
+    const alloc = std.testing.allocator;
+    const filler = ("# long script transport filler " ++ "." ** 140 ++ "\n") ** 160;
+    const script = filler ++
+        "if IFS= read -r value; then printf 'stdin=pipe:%s\\n' \"$value\"; else printf 'stdin=eof\\n'; fi\nprintf 'long-script-ok\\n'\n";
+    try std.testing.expect(script.len > 20 * 1024);
+
+    const result = try executeCommand(.{
+        .max_command_output_bytes = 4096,
+    }, alloc, script, lease_home.root);
+    defer alloc.free(result.output);
+
+    try std.testing.expect(std.mem.find(u8, result.output, "exit_code=0\n") != null);
+    try std.testing.expect(std.mem.find(u8, result.output, "stdin=eof\n") != null);
+    try std.testing.expect(std.mem.find(u8, result.output, "long-script-ok\n") != null);
+}
+
+test "large command streams retain full artifacts and bounded previews" {
+    try test_tier.requireSlow();
+    var lease_home: test_env.LeaseHome = undefined;
+    try lease_home.install(std.testing.allocator);
+    defer lease_home.deinit(std.testing.allocator);
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi)
+        return test_tier.skip(.platform_unsupported, "requires POSIX shell output");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    try tmp.dir.createDirPath(io_mod.getIo(), "session/logs/commands");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const artifact_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "session/logs/commands");
+    defer alloc.free(artifact_dir);
+
+    const cases = [_]struct {
+        command: []const u8,
+        text: []const u8,
+        stdout_bytes: usize,
+        stderr_bytes: usize,
+        preview: []const u8,
+        artifact_field: []const u8,
+    }{
+        .{
+            .command = "printf 'HEAD-1234567890-TAIL'",
+            .text = "HEAD-1234567890-TAIL",
+            .stdout_bytes = 20,
+            .stderr_bytes = 0,
+            .preview = "<stdout>\nHE\n[... 12 bytes truncated ...]\n0-TAIL\n</stdout>\n",
+            .artifact_field = "output_file=",
+        },
+        .{
+            .command = "printf 'ERR-1234567890-END' >&2",
+            .text = "ERR-1234567890-END",
+            .stdout_bytes = 0,
+            .stderr_bytes = 18,
+            .preview = "<stderr>\nER\n[... 10 bytes truncated ...]\n90-END\n</stderr>\n",
+            .artifact_field = "stderr_file=",
+        },
+    };
+    for (cases) |case| {
+        const result = try executeCommand(.{
+            .max_command_output_bytes = 16,
+            .command_artifact_dir = artifact_dir,
+        }, alloc, case.command, workspace);
+        defer alloc.free(result.output);
+        const foreground = result.command_result.?;
+        try std.testing.expectEqual(@as(?i64, 0), foreground.exit_code);
+        try std.testing.expect(foreground.truncated);
+        try std.testing.expectEqual(case.stdout_bytes, foreground.stdout_bytes);
+        try std.testing.expectEqual(case.stderr_bytes, foreground.stderr_bytes);
+        try std.testing.expect(std.mem.find(u8, result.output, "exit_code=0\n") != null);
+        try std.testing.expect(std.mem.find(u8, result.output, "truncated=true\n") != null);
+        const stdout_field = try std.fmt.allocPrint(alloc, "stdout_bytes={d}\n", .{case.stdout_bytes});
+        defer alloc.free(stdout_field);
+        const stderr_field = try std.fmt.allocPrint(alloc, "stderr_bytes={d}\n", .{case.stderr_bytes});
+        defer alloc.free(stderr_field);
+        try std.testing.expect(std.mem.find(u8, result.output, stdout_field) != null);
+        try std.testing.expect(std.mem.find(u8, result.output, stderr_field) != null);
+        try std.testing.expect(std.mem.find(u8, result.output, case.preview) != null);
+        const artifact_path = metadataField(result.output, case.artifact_field).?;
+        try std.testing.expect(std.mem.startsWith(u8, artifact_path, artifact_dir));
+        const artifact = try test_env.readAbsoluteFile(alloc, artifact_path, 128);
+        defer alloc.free(artifact);
+        try std.testing.expectEqualStrings(case.text, artifact);
+    }
+}
+
+const FailCommandArtifactSync = struct {
+    fail_calls: usize,
+    calls: usize = 0,
+
+    fn syncDir(raw: ?*anyopaque, _: std.Io.Dir) anyerror!void {
+        const self: *FailCommandArtifactSync =
+            @ptrCast(@alignCast(raw.?));
+        self.calls += 1;
+        if (self.calls <= self.fail_calls) return error.InjectedParentSyncFailure;
+    }
+};
+
+test "managed command artifact rename is confirmed or rejected after an indeterminate sync" {
+    try test_tier.requireSlow();
+    var lease_home: test_env.LeaseHome = undefined;
+    try lease_home.install(std.testing.allocator);
+    defer lease_home.deinit(std.testing.allocator);
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { fail_calls: usize, confirmed: bool }{
+        .{ .fail_calls = 1, .confirmed = true },
+        .{ .fail_calls = std.math.maxInt(usize), .confirmed = false },
+    };
+    for (cases) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+        try tmp.dir.createDir(io_mod.getIo(), "session", io_mod.private_dir_permissions);
+        const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+        defer alloc.free(workspace);
+        const session_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "session");
+        defer alloc.free(session_path);
+        var session_dir = try tmp.dir.openDir(io_mod.getIo(), "session", .{
+            .iterate = true,
+            .follow_symlinks = false,
+        });
+        defer session_dir.close(io_mod.getIo());
+        var sync_state = FailCommandArtifactSync{ .fail_calls = case.fail_calls };
+        var capability = try session_child_store.SessionChildCapability.initForTesting(
+            alloc,
+            session_dir,
+            session_path,
+            .writable,
+            .{
+                .replace_ops = .{
+                    .ctx = &sync_state,
+                    .sync_dir = FailCommandArtifactSync.syncDir,
+                },
+            },
+        );
+        defer capability.deinit();
+        const cfg = Config{
+            .max_command_output_bytes = 8,
+            .command_artifact_capability = &capability,
+        };
+
+        if (!case.confirmed) {
+            try std.testing.expectError(
+                error.SessionChildCommitIndeterminate,
+                executeCommand(cfg, alloc, "printf 'managed-command-output'", workspace),
+            );
+            try std.testing.expectEqual(@as(usize, 2), sync_state.calls);
+            const pending = capability.indeterminateEntryName(
+                .command_artifacts,
+            ) orelse return error.TestExpectedEqual;
+            _ = try capability.stat(.command_artifacts, pending);
+            continue;
+        }
+
+        const result = try executeCommand(cfg, alloc, "printf 'managed-command-output'", workspace);
+        defer alloc.free(result.output);
+        const commands = try std.fs.path.join(alloc, &.{ session_path, "logs", "commands" });
+        defer alloc.free(commands);
+        var entries = try capability.iterate(alloc, .command_artifacts);
+        defer entries.deinit();
+        try std.testing.expectEqual(@as(usize, 3), entries.names.len);
+        const output_path = metadataField(result.output, "output_file=").?;
+        try std.testing.expect(std.mem.startsWith(u8, output_path, commands));
+        const output_handle = std.fs.path.basename(output_path);
+        try std.testing.expect(!capability.hasIndeterminateEntry(
+            .command_artifacts,
+            output_handle,
+        ));
+        const output = try test_env.readAbsoluteFile(alloc, output_path, 128);
+        defer alloc.free(output);
+        var output_digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(output, &output_digest, .{});
+        try std.testing.expect(artifact_digest.handleMatchesContentDigest(
+            output_handle,
+            command_artifact_log_suffix,
+            output_digest,
+        ));
+        try std.testing.expectEqual(@as(usize, 2), sync_state.calls);
+    }
+}
+
+fn metadataField(output: []const u8, prefix: []const u8) ?[]const u8 {
+    var remaining = output;
+    while (remaining.len > 0) {
+        const line_end = std.mem.findScalar(u8, remaining, '\n') orelse remaining.len;
+        const line = remaining[0..line_end];
+        if (std.mem.startsWith(u8, line, prefix)) return line[prefix.len..];
+        if (line_end == remaining.len) break;
+        remaining = remaining[line_end + 1 ..];
+    }
+    return null;
+}
+
+fn absoluteFileExists(path: []const u8) bool {
+    var file = std.Io.Dir.openFileAbsolute(io_mod.getIo(), path, .{}) catch return false;
+    file.close(io_mod.getIo());
+    return true;
+}
+
+const StreamCapture = struct {
+    alloc: Allocator,
+    chunks: std.ArrayList([]u8) = .empty,
+    streams: std.ArrayList(CommandOutputStream) = .empty,
+
+    fn onChunk(ctx: *anyopaque, _: ?types.ToolLifecycleId, stream: CommandOutputStream, chunk: []const u8) !void {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        const owned = try mem_utils.dupe(self.alloc, chunk);
+        errdefer mem_utils.free(self.alloc, owned);
+        try self.chunks.append(self.alloc, owned);
+        errdefer self.chunks.items.len -= 1;
+        try self.streams.append(self.alloc, stream);
+    }
+
+    fn deinit(self: *@This()) void {
+        for (self.chunks.items) |chunk| mem_utils.free(self.alloc, chunk);
+        self.chunks.deinit(self.alloc);
+        self.streams.deinit(self.alloc);
+    }
+
+    fn contains(self: *const @This(), stream: CommandOutputStream, text: []const u8) bool {
+        for (self.streams.items, self.chunks.items) |seen_stream, chunk| {
+            if (seen_stream == stream and std.mem.eql(u8, chunk, text)) return true;
+        }
+        return false;
+    }
+};
+
+const CancelAfterOutput = struct {
+    flag: *std.atomic.Value(bool),
+    needle: []const u8,
+    seen: bool = false,
+
+    fn onChunk(ctx: *anyopaque, _: ?types.ToolLifecycleId, _: CommandOutputStream, chunk: []const u8) !void {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        if (std.mem.find(u8, chunk, self.needle) == null) return;
+        self.seen = true;
+        self.flag.store(true, .seq_cst);
+    }
+};
+
+const FailOutput = struct {
+    cancel_flag: ?*std.atomic.Value(bool) = null,
+    seen: bool = false,
+
+    fn onChunk(ctx: *anyopaque, _: ?types.ToolLifecycleId, _: CommandOutputStream, _: []const u8) !void {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        self.seen = true;
+        if (self.cancel_flag) |flag| flag.store(true, .seq_cst);
+        return error.TestOutputCallbackFailure;
+    }
+};
+
+test "line buffered streaming preserves stream identity and incomplete tails" {
+    try test_tier.requireSlow();
+    var lease_home: test_env.LeaseHome = undefined;
+    try lease_home.install(std.testing.allocator);
+    defer lease_home.deinit(std.testing.allocator);
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi)
+        return test_tier.skip(.platform_unsupported, "requires POSIX shell output");
+    const cases = [_]struct { command: []const u8, stderr: bool }{
+        .{ .command = "printf 'one\\ntwo'", .stderr = false },
+        .{ .command = "printf 'out\\n'; printf 'err\\ntail' >&2", .stderr = true },
+    };
+    for (cases) |case| {
+        var capture = StreamCapture{ .alloc = std.testing.allocator };
+        defer capture.deinit();
+        const result = try executeCommand(.{
+            .max_command_output_bytes = 4096,
+            .output_chunk_ctx = @ptrCast(&capture),
+            .on_output_chunk = StreamCapture.onChunk,
+        }, std.testing.allocator, case.command, lease_home.root);
+        defer std.testing.allocator.free(result.output);
+        if (case.stderr) {
+            try std.testing.expectEqual(@as(usize, 3), capture.chunks.items.len);
+            try std.testing.expect(capture.contains(.stdout, "out\n"));
+            try std.testing.expect(capture.contains(.stderr, "err\n"));
+            try std.testing.expect(capture.contains(.stderr, "tail"));
+        } else {
+            try std.testing.expectEqual(@as(usize, 2), capture.chunks.items.len);
+            try std.testing.expectEqual(.stdout, capture.streams.items[0]);
+            try std.testing.expectEqual(.stdout, capture.streams.items[1]);
+            try std.testing.expectEqualStrings("one\n", capture.chunks.items[0]);
+            try std.testing.expectEqualStrings("two", capture.chunks.items[1]);
+        }
+    }
+}
+
+test "multi-reader stream failure marks output incomplete" {
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi)
+        return test_tier.skip(.platform_unsupported, "requires POSIX pipes");
+
+    const failed_pipe = try std.Io.Threaded.pipe2(.{});
+    const clean_pipe = try std.Io.Threaded.pipe2(.{});
+    var failed_read = std.Io.File{
+        .handle = failed_pipe[0],
+        .flags = .{ .nonblocking = false },
+    };
+    var failed_write = std.Io.File{
+        .handle = failed_pipe[1],
+        .flags = .{ .nonblocking = false },
+    };
+    var clean_read = std.Io.File{
+        .handle = clean_pipe[0],
+        .flags = .{ .nonblocking = false },
+    };
+    var clean_write = std.Io.File{
+        .handle = clean_pipe[1],
+        .flags = .{ .nonblocking = false },
+    };
+    failed_read.close(std.testing.io);
+    failed_write.close(std.testing.io);
+    clean_write.close(std.testing.io);
+    defer clean_read.close(std.testing.io);
+
+    var buffer: std.Io.File.MultiReader.Buffer(2) = undefined;
+    var multi_reader: std.Io.File.MultiReader = undefined;
+    multi_reader.init(
+        std.testing.allocator,
+        std.testing.io,
+        buffer.toStreams(),
+        &.{ failed_read, clean_read },
+    );
+    defer multi_reader.deinit();
+
+    var output_incomplete = false;
+    try multi_reader.fill(1, .none);
+    recordMultiReaderFailure(&multi_reader, &output_incomplete, .{});
+    try std.testing.expect(output_incomplete);
+    try std.testing.expectError(error.EndOfStream, multi_reader.fill(1, .none));
+}
+
+test "presentation failure preserves the complete command result" {
+    try test_tier.requireSlow();
+    var lease_home: test_env.LeaseHome = undefined;
+    try lease_home.install(std.testing.allocator);
+    defer lease_home.deinit(std.testing.allocator);
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi)
+        return test_tier.skip(.platform_unsupported, "requires POSIX shell output");
+
+    var trigger = FailOutput{};
+    const result = try executeCommand(.{
+        .max_command_output_bytes = 4096,
+        .output_chunk_ctx = @ptrCast(&trigger),
+        .on_output_chunk = FailOutput.onChunk,
+    }, std.testing.allocator, "printf 'first\\nsecond\\n'", lease_home.root);
+    defer std.testing.allocator.free(result.output);
+
+    try std.testing.expect(trigger.seen);
+    try std.testing.expectEqual(@as(?i64, 0), result.command_result.?.exit_code);
+    try std.testing.expect(std.mem.find(u8, result.output, "first\nsecond") != null);
+}
+
+test "raw callback projection preserves bytes without changing command result" {
+    try test_tier.requireSlow();
+    var lease_home: test_env.LeaseHome = undefined;
+    try lease_home.install(std.testing.allocator);
+    defer lease_home.deinit(std.testing.allocator);
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi)
+        return test_tier.skip(.platform_unsupported, "requires POSIX binary output");
+
+    var safe_capture = StreamCapture{ .alloc = std.testing.allocator };
+    defer safe_capture.deinit();
+    const safe_result = try executeCommand(.{
+        .max_command_output_bytes = 4096,
+        .output_chunk_ctx = @ptrCast(&safe_capture),
+        .on_output_chunk = StreamCapture.onChunk,
+    }, std.testing.allocator, "printf '\\000\\377'", lease_home.root);
+    defer std.testing.allocator.free(safe_result.output);
+    try std.testing.expectEqual(@as(usize, 0), safe_capture.chunks.items.len);
+
+    var raw_capture = StreamCapture{ .alloc = std.testing.allocator };
+    defer raw_capture.deinit();
+    const raw_result = try executeCommand(.{
+        .max_command_output_bytes = 4096,
+        .output_chunk_ctx = @ptrCast(&raw_capture),
+        .on_output_chunk = StreamCapture.onChunk,
+        .callback_projection = .raw,
+    }, std.testing.allocator, "printf '\\000\\377'", lease_home.root);
+    defer std.testing.allocator.free(raw_result.output);
+
+    try std.testing.expectEqual(@as(usize, 1), raw_capture.chunks.items.len);
+    try std.testing.expectEqualSlices(
+        u8,
+        &.{ 0x00, 0xff },
+        raw_capture.chunks.items[0],
+    );
+    try std.testing.expectEqualSlices(u8, safe_result.output, raw_result.output);
+}
+
+test "accepted callbacks preserve repeated newline-free stream order" {
+    const alloc = std.testing.allocator;
+    var capture = StreamCapture{ .alloc = alloc };
+    defer capture.deinit();
+    const cfg = Config{
+        .max_command_output_bytes = 4096,
+        .accepted_output_chunk_ctx = @ptrCast(&capture),
+        .on_accepted_output_chunk = StreamCapture.onChunk,
+    };
+    var output = OutputCollector.init(alloc, cfg);
+    defer output.deinit();
+    var emitter: OutputChunkEmitter = .{};
+    defer emitter.deinit(alloc);
+
+    const writes = [_]struct { stream: CommandOutputStream, text: []const u8 }{
+        .{ .stream = .stderr, .text = "E1" },
+        .{ .stream = .stdout, .text = "O1" },
+        .{ .stream = .stderr, .text = "E2" },
+        .{ .stream = .stdout, .text = "O2" },
+    };
+    for (writes) |write| try emitter.append(alloc, &output, write.stream, write.text, cfg);
+    emitter.flush(alloc, cfg);
+
+    try std.testing.expectEqual(writes.len, capture.chunks.items.len);
+    for (writes, capture.streams.items, capture.chunks.items) |write, stream, chunk| {
+        try std.testing.expectEqual(write.stream, stream);
+        try std.testing.expectEqualStrings(write.text, chunk);
+    }
+}
+
+test "cancellation requested by a failing output callback dominates its error" {
+    try test_tier.requireSlow();
+    var lease_home: test_env.LeaseHome = undefined;
+    try lease_home.install(std.testing.allocator);
+    defer lease_home.deinit(std.testing.allocator);
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi)
+        return test_tier.skip(.platform_unsupported, "requires POSIX cancellation");
+
+    var cancel = std.atomic.Value(bool).init(false);
+    var trigger = FailOutput{ .cancel_flag = &cancel };
+
+    try std.testing.expectError(error.Cancelled, executeCommand(.{
+        .max_command_output_bytes = 4096,
+        .cancel_flag = &cancel,
+        .output_chunk_ctx = @ptrCast(&trigger),
+        .on_output_chunk = FailOutput.onChunk,
+    }, std.testing.allocator, "printf 'CANCEL-AND-FAIL\\n'; sleep 5", lease_home.root));
+    try std.testing.expect(trigger.seen);
+}
+
+test "cancellation preserves termination grace for inline and invoked scripts" {
+    try test_tier.requireSlow();
+    var lease_home: test_env.LeaseHome = undefined;
+    try lease_home.install(std.testing.allocator);
+    defer lease_home.deinit(std.testing.allocator);
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi)
+        return test_tier.skip(.platform_unsupported, "requires POSIX signal handling");
+
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    const source = "trap 'sleep 3; exit 130' TERM; printf 'GRACE-READY\\n'; while :; do sleep 1; done";
+    {
+        var script = try tmp.dir.createFile(io_mod.getIo(), "grace-script.sh", .{});
+        defer script.close(io_mod.getIo());
+        try script.writeStreamingAll(io_mod.getIo(), "#!/bin/sh\n" ++ source ++ "\n");
+        try script.setPermissions(io_mod.getIo(), std.Io.File.Permissions.fromMode(0o700));
+    }
+    for ([_][]const u8{ source, "./grace-script.sh" }) |command| {
+        var cancel = std.atomic.Value(bool).init(false);
+        var trigger = CancelAfterOutput{ .flag = &cancel, .needle = "GRACE-READY" };
+        const result = try executeCommand(.{
+            .max_command_output_bytes = 4096,
+            .cancel_flag = &cancel,
+            .output_chunk_ctx = @ptrCast(&trigger),
+            .on_output_chunk = CancelAfterOutput.onChunk,
+        }, alloc, command, workspace);
+        defer alloc.free(result.output);
+        try std.testing.expect(trigger.seen);
+        try std.testing.expect(result.cancelled);
+        try std.testing.expect(result.command_result.?.duration_ms.? >= 500);
+    }
+}
+
+test "cancellation returns a synchronized result whose artifact and truncation follow the output cap" {
+    try test_tier.requireSlow();
+    var lease_home: test_env.LeaseHome = undefined;
+    try lease_home.install(std.testing.allocator);
+    defer lease_home.deinit(std.testing.allocator);
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi)
+        return test_tier.skip(.platform_unsupported, "requires POSIX cancellation");
+
+    const alloc = std.testing.allocator;
+    const cases = [_]struct {
+        command: []const u8,
+        needle: []const u8,
+        cap: usize,
+        expected: []const u8,
+        truncated: bool,
+    }{
+        // The output crosses the cap before cancellation lands.
+        .{
+            .command = "trap 'exit 0' TERM; printf 'HEAD-1234567890-TAIL\\nCANCEL-READY\\n'; while :; do :; done",
+            .needle = "CANCEL-READY",
+            .cap = 16,
+            .expected = "HEAD-1234567890-TAIL\nCANCEL-READY\n",
+            .truncated = true,
+        },
+        // The output exceeds the preview budget but stays under the cap.
+        .{
+            .command = "trap 'printf \"TERM-TAIL-ONLY\\n\"; exit 0' TERM; printf 'BELOW-CAP-READY-12345678901234567890123456789012345678901234567890\\n'; while :; do :; done",
+            .needle = "BELOW-CAP-READY",
+            .cap = 128,
+            .expected = "BELOW-CAP-READY-12345678901234567890123456789012345678901234567890\nTERM-TAIL-ONLY\n",
+            .truncated = false,
+        },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqual(case.truncated, case.expected.len > case.cap);
+        if (!case.truncated) try std.testing.expect(case.expected.len > streamPreviewLimit(case.cap));
+
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+        try tmp.dir.createDirPath(io_mod.getIo(), "artifacts");
+        const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+        defer alloc.free(workspace);
+        const artifact_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "artifacts");
+        defer alloc.free(artifact_dir);
+
+        var cancel = std.atomic.Value(bool).init(false);
+        var trigger = CancelAfterOutput{
+            .flag = &cancel,
+            .needle = case.needle,
+        };
+        const result = try executeCommand(.{
+            .max_command_output_bytes = case.cap,
+            .cancel_flag = &cancel,
+            .output_chunk_ctx = @ptrCast(&trigger),
+            .on_output_chunk = CancelAfterOutput.onChunk,
+            .command_artifact_dir = artifact_dir,
+        }, alloc, case.command, workspace);
+        defer alloc.free(result.output);
+
+        try std.testing.expect(trigger.seen);
+        try std.testing.expect(result.cancelled);
+        const foreground = result.command_result.?;
+        try std.testing.expectEqual(case.truncated, foreground.truncated);
+        try std.testing.expectEqual(case.expected.len, foreground.stdout_bytes);
+        try std.testing.expectEqual(@as(usize, 0), foreground.stderr_bytes);
+        try std.testing.expectEqual(case.truncated, std.mem.find(u8, result.output, "bytes truncated") != null);
+        const truncated_line = if (case.truncated) "truncated=true\n" else "truncated=false\n";
+        try std.testing.expect(std.mem.find(u8, result.output, truncated_line) != null);
+
+        const output_path = foreground.output_file orelse return error.TestExpectedEqual;
+        const artifact = try test_env.readAbsoluteFile(alloc, output_path, 256);
+        defer alloc.free(artifact);
+        try std.testing.expectEqualStrings(case.expected, artifact);
+    }
+}
+
+extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+
+fn openReadyFifoForTest(path: []const u8) !std.Io.File {
+    const path_z = try std.testing.allocator.dupeZ(u8, path);
+    defer std.testing.allocator.free(path_z);
+    if (mkfifo(path_z, 0o600) != 0) return error.TestReadyFifoCreationFailed;
+    const fd = try std.posix.openat(std.posix.AT.FDCWD, path, .{
+        .ACCMODE = .RDWR,
+        .NONBLOCK = true,
+        .CLOEXEC = true,
+    }, 0);
+    return .{ .handle = fd, .flags = .{ .nonblocking = true } };
+}
+
+const CancelOnReadyForTest = struct {
+    ready: std.Io.File,
+    flag: *std.atomic.Value(bool),
+    seen: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *@This()) void {
+        defer self.flag.store(true, .seq_cst);
+        expectReadyByteForTest(self.ready) catch return;
+        self.seen.store(true, .seq_cst);
+    }
+};
+
+test "zero-output cancellation remains a bare error" {
+    try test_tier.requireSlow();
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi)
+        return test_tier.skip(.platform_unsupported, "requires POSIX readiness FIFO");
+    var lease_home: test_env.LeaseHome = undefined;
+    try lease_home.install(std.testing.allocator);
+    defer lease_home.deinit(std.testing.allocator);
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    const ready_path = try std.fs.path.join(alloc, &.{ workspace, "zero-output-ready" });
+    defer alloc.free(ready_path);
+    const ready_fifo = try openReadyFifoForTest(ready_path);
+    defer ready_fifo.close(io_mod.getIo());
+    const quoted_ready = try shellQuote(alloc, ready_path);
+    defer alloc.free(quoted_ready);
+    const command = try std.fmt.allocPrint(
+        alloc,
+        "printf R > {s}; exec sleep 30",
+        .{quoted_ready},
+    );
+    defer alloc.free(command);
+
+    var cancel = std.atomic.Value(bool).init(false);
+    var watcher = CancelOnReadyForTest{ .ready = ready_fifo, .flag = &cancel };
+    const thread = try std.Thread.spawn(.{}, CancelOnReadyForTest.run, .{&watcher});
+    defer thread.join();
+
+    try std.testing.expectError(error.Cancelled, executeCommand(.{
+        .max_command_output_bytes = 1024,
+        .cancel_flag = &cancel,
+        .timeout_ms = 3000,
+    }, alloc, command, workspace));
+    try std.testing.expect(watcher.seen.load(.seq_cst));
+}
+
+test "artifact write failure after cancellation remains a bare error" {
+    try test_tier.requireSlow();
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi)
+        return test_tier.skip(.platform_unsupported, "requires POSIX readiness FIFO");
+
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    const ready_path = try std.fs.path.join(alloc, &.{ workspace, "cancel-ready" });
+    defer alloc.free(ready_path);
+    const ready_fifo = try openReadyFifoForTest(ready_path);
+    defer ready_fifo.close(io_mod.getIo());
+    const quoted_ready = try shellQuote(alloc, ready_path);
+    defer alloc.free(quoted_ready);
+    const script = try std.fmt.allocPrint(
+        alloc,
+        "trap 'printf \"CANCEL-TAIL\\n\"; exit 0' TERM; printf R > {s}; while :; do :; done",
+        .{quoted_ready},
+    );
+    defer alloc.free(script);
+    const argv = [_][]const u8{ "/bin/sh", "-c", script };
+    var child = try std.process.spawn(io_mod.getIo(), .{
+        .argv = &argv,
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+        .cwd = .{ .path = workspace },
+        .pgid = 0,
+    });
+    defer cleanupChild(&child);
+
+    var cancel = std.atomic.Value(bool).init(false);
+    const cfg = Config{
+        .max_command_output_bytes = 1024,
+        .cancel_flag = &cancel,
+    };
+    var output = OutputCollector.init(alloc, cfg);
+    defer output.deinit();
+    const artifact_path = try std.fs.path.join(alloc, &.{ workspace, "read-only.log" });
+    defer alloc.free(artifact_path);
+    {
+        const file = try tmp.dir.createFile(io_mod.getIo(), "read-only.log", .{});
+        file.close(io_mod.getIo());
+    }
+    output.artifact = .{
+        .output_file = artifact_path,
+        .stdout_file = artifact_path,
+        .stderr_file = artifact_path,
+        .output = .{ .external = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), artifact_path, .{}) },
+        .stdout = .{ .external = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), artifact_path, .{}) },
+        .stderr = .{ .external = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), artifact_path, .{}) },
+    };
+
+    var watcher = CancelOnReadyForTest{ .ready = ready_fifo, .flag = &cancel };
+    const watcher_thread = try std.Thread.spawn(.{}, CancelOnReadyForTest.run, .{&watcher});
+    defer watcher_thread.join();
+
+    const process_group_id = child.id;
+    var observer = try ProcessObserver.init(&child, .{});
+    defer observer.deinit();
+    try observer.start();
+    defer observer.abort(process_group_id);
+    var leader_status: ?command_contract.CommandStatus = null;
+    try std.testing.expectError(error.Cancelled, collectOutputForProcess(
+        alloc,
+        &observer,
+        &output,
+        cfg,
+        null,
+        process_group_id,
+        .process_group,
+        &leader_status,
+    ));
+    try std.testing.expect(watcher.seen.load(.seq_cst));
+}
+
+test "foreground force cleanup preserves the supervisor" {
+    if (comptime !supports_foreground_session)
+        return test_tier.skip(.platform_unsupported, "requires POSIX signal masks");
+    const mask = foregroundSupervisorSignalMask();
+    try std.testing.expect(std.posix.sigismember(&mask, std.posix.SIG.TERM));
+    try std.testing.expect(std.posix.sigismember(&mask, foreground_session_force_signal));
+
+    try std.testing.expectEqual(
+        ForegroundSessionTerminationRequest.force,
+        mergeForegroundSessionTerminationRequest(.graceful, foreground_session_force_signal),
+    );
+    try std.testing.expectEqual(
+        ForegroundSessionTerminationRequest.force,
+        mergeForegroundSessionTerminationRequest(.force, std.posix.SIG.TERM),
+    );
+
+    const timeout = terminationSignalPlan(.foreground_supervisor, .force);
+    try std.testing.expect(timeout.scope == .supervisor);
+    try std.testing.expectEqual(foreground_session_force_signal, timeout.signal);
+
+    const cancellation = terminationSignalPlan(.foreground_supervisor, .cooperative);
+    try std.testing.expect(cancellation.scope == .process_group);
+    try std.testing.expectEqual(std.posix.SIG.TERM, cancellation.signal);
+
+    const ordinary = terminationSignalPlan(.process_group, .force);
+    try std.testing.expect(ordinary.scope == .process_group);
+    try std.testing.expectEqual(std.posix.SIG.KILL, ordinary.signal);
+}
+
+test "foreground force request dominates graceful termination" {
+    const actions = [_]struct {
+        request: ForegroundSessionTerminationRequest,
+        started_ms: ?i64,
+        forced: bool,
+        now_ms: i64,
+        expected: ForegroundTerminationAction,
+    }{
+        .{ .request = .none, .started_ms = null, .forced = false, .now_ms = 1000, .expected = .none },
+        .{ .request = .graceful, .started_ms = null, .forced = false, .now_ms = 1000, .expected = .begin_graceful },
+        .{ .request = .graceful, .started_ms = 1000, .forced = false, .now_ms = 1699, .expected = .none },
+        .{ .request = .graceful, .started_ms = 1000, .forced = false, .now_ms = 1700, .expected = .force },
+        .{ .request = .force, .started_ms = 1000, .forced = false, .now_ms = 1001, .expected = .force },
+        .{ .request = .force, .started_ms = 1000, .forced = true, .now_ms = 2000, .expected = .none },
+    };
+    for (actions) |case| {
+        try std.testing.expectEqual(
+            case.expected,
+            decideForegroundTerminationAction(case.request, case.started_ms, case.forced, case.now_ms),
+        );
+    }
+
+    const deadlines = [_]struct {
+        observed: ForegroundSessionTerminationRequest,
+        owner_alive: bool,
+        deadline_ms: ?i64,
+        now_ms: i64,
+        expected: ForegroundSessionTerminationRequest,
+    }{
+        .{ .observed = .none, .owner_alive = true, .deadline_ms = 1700, .now_ms = 1699, .expected = .none },
+        .{ .observed = .none, .owner_alive = true, .deadline_ms = 1700, .now_ms = 1700, .expected = .force },
+        .{ .observed = .graceful, .owner_alive = true, .deadline_ms = 1700, .now_ms = 2000, .expected = .graceful },
+        .{ .observed = .none, .owner_alive = false, .deadline_ms = null, .now_ms = 1000, .expected = .force },
+        .{ .observed = .graceful, .owner_alive = false, .deadline_ms = 1700, .now_ms = 1000, .expected = .force },
+    };
+    for (deadlines) |case| {
+        try std.testing.expectEqual(
+            case.expected,
+            foregroundRequestAtDeadline(case.observed, case.owner_alive, case.deadline_ms, case.now_ms),
+        );
+    }
+}
+
+test "termination source resolution honors the supervisor fallback window at exact boundaries" {
+    try std.testing.expectEqual(@as(?i64, null), foreground_supervisor_fallback_deadline_ms(null));
+    try std.testing.expectEqual(@as(?i64, 1200), foreground_supervisor_fallback_deadline_ms(1000));
+    try std.testing.expectEqual(
+        @as(?i64, std.math.maxInt(i64)),
+        foreground_supervisor_fallback_deadline_ms(std.math.maxInt(i64) - 100),
+    );
+
+    const deadline_ms: i64 = 1000;
+    const fallback_ms = deadline_ms + foreground_supervisor_handoff_ms;
+    const cases = [_]struct {
+        protocol: TerminationProtocol = .foreground_supervisor,
+        cancel: bool,
+        deadline: ?i64 = deadline_ms,
+        now: i64,
+        expected: TerminationSource,
+    }{
+        .{ .cancel = false, .now = deadline_ms - 1, .expected = .natural },
+        .{ .cancel = true, .now = deadline_ms, .expected = .cancelled },
+        .{ .cancel = false, .now = deadline_ms, .expected = .timed_out },
+        .{ .cancel = true, .now = fallback_ms - 1, .expected = .cancelled },
+        .{ .cancel = true, .now = fallback_ms, .expected = .timed_out },
+        .{ .cancel = false, .now = fallback_ms, .expected = .timed_out },
+        .{ .protocol = .process_group, .cancel = true, .now = fallback_ms, .expected = .cancelled },
+        .{ .cancel = false, .deadline = null, .now = fallback_ms, .expected = .natural },
+        .{ .cancel = true, .deadline = null, .now = fallback_ms, .expected = .cancelled },
+    };
+    for (cases) |case| {
+        const source = pending_termination_source(case.protocol, case.cancel, case.deadline, case.now);
+        try std.testing.expectEqual(case.expected, source);
+        if (source == .cancelled and case.protocol == .foreground_supervisor) {
+            const request = foregroundRequestAtDeadline(.graceful, true, fallback_ms, case.now);
+            try std.testing.expectEqual(ForegroundSessionTerminationRequest.graceful, request);
+            try std.testing.expectEqual(
+                ForegroundTerminationAction.begin_graceful,
+                decideForegroundTerminationAction(request, null, false, case.now),
+            );
+        }
+    }
+}
+
+test "timeout prevents captured user shell from evaluating trailing statements" {
+    try test_tier.requireSlow();
+    var lease_home: test_env.LeaseHome = undefined;
+    try lease_home.install(std.testing.allocator);
+    defer lease_home.deinit(std.testing.allocator);
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi)
+        return test_tier.skip(.platform_unsupported, "requires POSIX signal handling");
+    std.Io.Dir.accessAbsolute(io_mod.getIo(), "/bin/zsh", .{}) catch
+        return test_tier.skip(.missing_tool, "/bin/zsh is unavailable");
+
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const effect_path = try std.fs.path.join(alloc, &.{ workspace, "post-timeout-effect.txt" });
+    defer alloc.free(effect_path);
+    const quoted_effect = try shellQuote(alloc, effect_path);
+    defer alloc.free(quoted_effect);
+    var capture = StreamCapture{ .alloc = alloc };
+    defer capture.deinit();
+    const command = try std.fmt.allocPrint(
+        alloc,
+        "sleep 2; printf 'SHOULD-NOT-RUN\\n'; printf 'SHOULD-NOT-RUN' > {s}",
+        .{quoted_effect},
+    );
+    defer alloc.free(command);
+
+    try std.testing.expectError(error.TimeoutExpired, executeCommandInEnvironment(.{
+        .max_command_output_bytes = 1024,
+        .output_chunk_ctx = @ptrCast(&capture),
+        .on_output_chunk = StreamCapture.onChunk,
+        .timeout_ms = 120,
+    }, alloc, command, workspace, .{ .user = "/bin/zsh" }));
+    try std.testing.expect(!capture.contains(.stdout, "SHOULD-NOT-RUN\n"));
+    try std.testing.expect(!absoluteFileExists(effect_path));
+}
+
+test "timeout remains dominant when its output callback fails" {
+    try std.testing.expect(
+        mapTerminationError(
+            .timed_out,
+            null,
+            "output collection",
+            error.TestOutputCallbackFailure,
+            .{},
+        ) == error.TimeoutExpired,
+    );
+}
+
+fn expectProcessGone(pid: std.posix.pid_t) !void {
+    // Returning from the supervisor is the process-tree cleanup barrier.
+    // Waiting here would hide a command that returned before cleanup settled.
+    try std.testing.expect(!try process_tree.processIsAlive(std.testing.allocator, pid));
+}
+
+/// Expects every PID a descendant published to `path` to be gone.
+fn expectPublishedProcessesGone(alloc: Allocator, path: []const u8, expected_count: usize) !void {
+    const text = try test_env.readAbsoluteFile(alloc, path, 4096);
+    defer alloc.free(text);
+    var pids: std.ArrayList(std.posix.pid_t) = .empty;
+    defer pids.deinit(alloc);
+    var tokens = std.mem.tokenizeAny(u8, text, " \t\r\n");
+    while (tokens.next()) |token| {
+        try pids.append(alloc, try std.fmt.parseInt(std.posix.pid_t, token, 10));
+    }
+    defer for (pids.items) |pid| {
+        std.posix.kill(pid, std.posix.SIG.KILL) catch {};
+    };
+    try std.testing.expectEqual(expected_count, pids.items.len);
+    for (pids.items) |pid| try expectProcessGone(pid);
+}
+
+const TimeoutEscape = enum { same_group, setsid, setsid_double_fork, env_cleared_fan_out };
+
+fn timeoutEscapeCommand(alloc: Allocator, escape: TimeoutEscape, pid_path: []const u8) ![]u8 {
+    const quoted_pid_path = try shellQuote(alloc, pid_path);
+    defer alloc.free(quoted_pid_path);
+    return switch (escape) {
+        .same_group => std.fmt.allocPrint(
+            alloc,
+            "sleep 30 & child=$!; printf '%s' \"$child\" > {s}; wait",
+            .{quoted_pid_path},
+        ),
+        // A one-shot signal.pause() can return on SIGCHLD from the
+        // intermediate fork. Each process keeps a writer for this empty
+        // anonymous pipe, so reads cannot finish before termination.
+        .setsid, .setsid_double_fork => std.fmt.allocPrint(
+            alloc,
+            "python3 -c 'import os\n" ++
+                "block_r,block_w=os.pipe()\n" ++
+                "pid=os.fork()\n" ++
+                "if pid == 0:\n" ++
+                " os.setsid()\n" ++
+                "{s}" ++
+                " null=os.open(\"/dev/null\",os.O_RDWR)\n" ++
+                " os.dup2(null,0); os.dup2(null,1); os.dup2(null,2)\n" ++
+                " with open(\"{s}\",\"w\") as output: output.write(str(os.getpid()))\n" ++
+                " os.read(block_r,1)\n" ++
+                "else:\n" ++
+                " os.read(block_r,1)'",
+            .{
+                if (escape == .setsid_double_fork) " grandchild=os.fork()\n if grandchild > 0: os._exit(0)\n" else "",
+                pid_path,
+            },
+        ),
+        .env_cleared_fan_out => std.fmt.allocPrint(
+            alloc,
+            "/usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/python3 -c 'import os,time\n" ++
+                "for index in range(16):\n" ++
+                " pid=os.fork()\n" ++
+                " if pid == 0:\n" ++
+                "  os.setsid()\n" ++
+                "  grandchild=os.fork()\n" ++
+                "  if grandchild > 0: os._exit(0)\n" ++
+                "  with open(\"{s}\",\"a\") as output: output.write(str(os.getpid())+\"\\n\")\n" ++
+                "  null=os.open(\"/dev/null\",os.O_RDWR)\n" ++
+                "  os.dup2(null,0); os.dup2(null,1); os.dup2(null,2)\n" ++
+                "  time.sleep(30)\n" ++
+                "while True: time.sleep(1)'",
+            .{pid_path},
+        ),
+    };
+}
+
+test "timeout terminates descendants that escape the process group or environment" {
+    try test_tier.requireSlow();
+    var lease_home: test_env.LeaseHome = undefined;
+    try lease_home.install(std.testing.allocator);
+    defer lease_home.deinit(std.testing.allocator);
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi)
+        return test_tier.skip(.platform_unsupported, "requires POSIX process tracking");
+
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { escape: TimeoutEscape, timeout_ms: usize, pids: usize }{
+        .{ .escape = .same_group, .timeout_ms = 2000, .pids = 1 },
+        .{ .escape = .setsid, .timeout_ms = 10_000, .pids = 1 },
+        .{ .escape = .setsid_double_fork, .timeout_ms = 10_000, .pids = 1 },
+        .{ .escape = .env_cleared_fan_out, .timeout_ms = 10_000, .pids = 16 },
+    };
+    for (cases) |case| {
+        if (case.escape == .env_cleared_fan_out and builtin.os.tag != .macos and builtin.os.tag != .linux) continue;
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(workspace);
+        const pid_path = try std.fs.path.join(alloc, &.{ workspace, "descendants.pids" });
+        defer alloc.free(pid_path);
+        const command = try timeoutEscapeCommand(alloc, case.escape, pid_path);
+        defer alloc.free(command);
+
+        try std.testing.expectError(error.TimeoutExpired, executeCommand(.{
+            .max_command_output_bytes = 1024,
+            .timeout_ms = case.timeout_ms,
+        }, alloc, command, workspace));
+        try expectPublishedProcessesGone(alloc, pid_path, case.pids);
+    }
+}
+
+const NaturalEscape = enum { inherited_streams, redirected_streams, setsid_redirected };
+
+test "natural command completion terminates descendants that outlive the command" {
+    try test_tier.requireSlow();
+    var lease_home: test_env.LeaseHome = undefined;
+    try lease_home.install(std.testing.allocator);
+    defer lease_home.deinit(std.testing.allocator);
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi)
+        return test_tier.skip(.platform_unsupported, "requires POSIX process tracking");
+
+    const alloc = std.testing.allocator;
+    for (std.enums.values(NaturalEscape)) |escape| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(workspace);
+        const pid_path = try std.fs.path.join(alloc, &.{ workspace, "background-child.pid" });
+        defer alloc.free(pid_path);
+        const quoted_pid_path = try shellQuote(alloc, pid_path);
+        defer alloc.free(quoted_pid_path);
+        // The setsid case would be killed before it publishes its PID unless
+        // the parent waits for readiness after setsid and stream redirection.
+        const command = switch (escape) {
+            .inherited_streams, .redirected_streams => try std.fmt.allocPrint(
+                alloc,
+                "sleep 30{s} & child=$!; printf '%s' \"$child\" > {s}",
+                .{ if (escape == .redirected_streams) " >/dev/null 2>&1" else "", quoted_pid_path },
+            ),
+            .setsid_redirected => try std.fmt.allocPrint(
+                alloc,
+                "python3 -c 'import os,time\n" ++
+                    "ready_r,ready_w=os.pipe()\n" ++
+                    "pid=os.fork()\n" ++
+                    "if pid == 0:\n" ++
+                    " os.close(ready_r)\n" ++
+                    " os.setsid()\n" ++
+                    " null=os.open(\"/dev/null\",os.O_RDWR)\n" ++
+                    " os.dup2(null,0); os.dup2(null,1); os.dup2(null,2)\n" ++
+                    " with open(\"{s}\",\"w\") as f: f.write(str(os.getpid()))\n" ++
+                    " os.write(ready_w,b\"R\"); os.close(ready_w)\n" ++
+                    " time.sleep(30)\n" ++
+                    "else:\n" ++
+                    " os.close(ready_w)\n" ++
+                    " if os.read(ready_r,1) != b\"R\": raise SystemExit(1)\n" ++
+                    " os.close(ready_r)'",
+                .{pid_path},
+            ),
+        };
+        defer alloc.free(command);
+        const result = try executeCommand(.{
+            .max_command_output_bytes = 1024,
+            .timeout_ms = 10_000,
+        }, alloc, command, workspace);
+        defer alloc.free(result.output);
+        try std.testing.expectEqual(@as(?i64, 0), result.command_result.?.exit_code);
+        try expectPublishedProcessesGone(alloc, pid_path, 1);
+    }
+}
+
+test "cancellation preserves grace and removes an escaped descendant" {
+    try test_tier.requireSlow();
+    var lease_home: test_env.LeaseHome = undefined;
+    try lease_home.install(std.testing.allocator);
+    defer lease_home.deinit(std.testing.allocator);
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi)
+        return test_tier.skip(.platform_unsupported, "requires POSIX process tracking");
+
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    const pid_path = try std.fs.path.join(alloc, &.{ workspace, "escaped-cancel.pid" });
+    defer alloc.free(pid_path);
+    const term_path = try std.fs.path.join(alloc, &.{ workspace, "escaped-cancel.term" });
+    defer alloc.free(term_path);
+    const command = try std.fmt.allocPrint(
+        alloc,
+        "python3 -c 'import os,signal,time\n" ++
+            "pid=os.fork()\n" ++
+            "if pid == 0:\n" ++
+            " os.setsid()\n" ++
+            " open(\"{s}\",\"w\").write(str(os.getpid()))\n" ++
+            " def stop(signum,frame):\n" ++
+            "  open(\"{s}\",\"w\").write(\"TERM\")\n" ++
+            "  time.sleep(3)\n" ++
+            "  raise SystemExit(130)\n" ++
+            " signal.signal(signal.SIGTERM,stop)\n" ++
+            " print(\"ESCAPED-GRACE-READY\",flush=True)\n" ++
+            " while True: time.sleep(1)\n" ++
+            "else:\n" ++
+            " while True: time.sleep(1)'",
+        .{ pid_path, term_path },
+    );
+    defer alloc.free(command);
+
+    var cancel = std.atomic.Value(bool).init(false);
+    var trigger = CancelAfterOutput{
+        .flag = &cancel,
+        .needle = "ESCAPED-GRACE-READY",
+    };
+    const result = try executeCommand(.{
+        .max_command_output_bytes = 4096,
+        .cancel_flag = &cancel,
+        .output_chunk_ctx = @ptrCast(&trigger),
+        .on_output_chunk = CancelAfterOutput.onChunk,
+    }, alloc, command, workspace);
+    defer alloc.free(result.output);
+
+    try std.testing.expect(trigger.seen);
+    try std.testing.expect(result.cancelled);
+    try std.testing.expect(result.command_result.?.duration_ms.? >= 500);
+    const term_text = try test_env.readAbsoluteFile(alloc, term_path, 64);
+    defer alloc.free(term_text);
+    try std.testing.expectEqualStrings("TERM", term_text);
+    try expectPublishedProcessesGone(alloc, pid_path, 1);
+}
+
+test "cancel and timeout tie chooses cancellation" {
+    var cancel = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(error.CancelledBeforeExecution, executeCommand(.{
+        .max_command_output_bytes = 1024,
+        .cancel_flag = &cancel,
+        .timeout_ms = 0,
+        .timeout_started_ms = 0,
+    }, std.testing.allocator, "must-not-execute", "."));
+}
+
+test "supervisor handoff does not extend the parent timeout deadline" {
+    try test_tier.requireSlow();
+    var lease_home: test_env.LeaseHome = undefined;
+    try lease_home.install(std.testing.allocator);
+    defer lease_home.deinit(std.testing.allocator);
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi)
+        return test_tier.skip(.platform_unsupported, "requires POSIX timeouts");
+
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    const effect_path = try std.fs.path.join(alloc, &.{ workspace, "handoff-effect" });
+    defer alloc.free(effect_path);
+    const quoted_effect = try shellQuote(alloc, effect_path);
+    defer alloc.free(quoted_effect);
+    const command = try std.fmt.allocPrint(
+        alloc,
+        "sleep 0.6; printf trailing > {s}",
+        .{quoted_effect},
+    );
+    defer alloc.free(command);
+
+    try std.testing.expectError(error.TimeoutExpired, executeCommand(.{
+        .max_command_output_bytes = 1024,
+        .timeout_ms = 500,
+    }, alloc, command, workspace));
+    try std.testing.expect(!absoluteFileExists(effect_path));
+}
+
+test "supervisor fallback force remains timeout dominant" {
+    try test_tier.requireSlow();
+    var lease_home: test_env.LeaseHome = undefined;
+    try lease_home.install(std.testing.allocator);
+    defer lease_home.deinit(std.testing.allocator);
+    if (comptime !supports_foreground_session)
+        return test_tier.skip(.platform_unsupported, "requires foreground sessions");
+
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    const term_path = try std.fs.path.join(alloc, &.{ workspace, "fallback.term" });
+    defer alloc.free(term_path);
+    const force_path = try std.fs.path.join(alloc, &.{ workspace, "fallback.force" });
+    defer alloc.free(force_path);
+
+    // A real signal-handling target exercises supervisor-protocol delivery.
+    // Readiness is emitted only after both handlers are installed.
+    const script =
+        "trap 'printf TERM > fallback.term; exit 130' TERM; " ++
+        "trap 'printf USR1 > fallback.force; exit 0' USR1; " ++
+        "printf R; while :; do :; done";
+    const argv = [_][]const u8{ "/bin/sh", "-c", script };
+    var child = try std.process.spawn(io_mod.getIo(), .{
+        .argv = &argv,
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+        .cwd = .{ .path = workspace },
+        .pgid = 0,
+    });
+    defer cleanupChild(&child);
+    const process_group_id = child.id;
+    var observer = try ProcessObserver.init(&child, .{});
+    defer observer.deinit();
+    try observer.start();
+    defer observer.abort(process_group_id);
+
+    var ready: [1]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 1), try std.posix.read(observer.stdout.handle, &ready));
+    try std.testing.expectEqual(@as(u8, 'R'), ready[0]);
+
+    const started_ms: i64 = 1000;
+    // The 2000 ms timeout plus the supervisor's 200 ms handoff window.
+    const fallback_ms: i64 = 3200;
+    var cancel = std.atomic.Value(bool).init(true);
+    const cfg = Config{
+        .max_command_output_bytes = 4096,
+        .cancel_flag = &cancel,
+        .timeout_ms = 2000,
+        .timeout_started_ms = started_ms,
+    };
+    var source: TerminationSource = .natural;
+    var signal_started_ms: ?i64 = null;
+    var force_kill_sent = false;
+    try updateTerminationSignalAt(
+        &observer,
+        process_group_id,
+        .foreground_supervisor,
+        cfg,
+        started_ms,
+        &source,
+        &signal_started_ms,
+        &force_kill_sent,
+        fallback_ms,
+    );
+    try std.testing.expectEqual(TerminationSource.timed_out, source);
+    try std.testing.expectEqual(@as(?i64, fallback_ms), signal_started_ms);
+    try std.testing.expect(force_kill_sent);
+
+    const status = try observer.awaitTermination(source);
+    const forced = try test_env.readAbsoluteFile(alloc, force_path, 32);
+    defer alloc.free(forced);
+    try std.testing.expectEqualStrings("USR1", forced);
+    try std.testing.expect(!absoluteFileExists(term_path));
+
+    var output = OutputCollector.init(alloc, cfg);
+    defer output.deinit();
+    try std.testing.expectError(error.TimeoutExpired, finishCollectedProcess(
+        &output,
+        status,
+        false,
+        0,
+        source,
+        false,
+    ));
+}

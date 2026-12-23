@@ -1,0 +1,51 @@
+{
+  "name": "libreirin",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Embed reirin agents and terminals in JavaScript hosts",
+  "type": "module",
+  "scripts": {
+    "test:node-wasm": "node tests/test-node-wasm.mjs",
+    "test:node-napi": "node tests/test-node-napi.mjs",
+    "test:browser-wasm": "node tests/test-browser-wasm.mjs"
+  },
+  "exports": {
+    ".": {
+      "node": {
+        "import": "./node.js",
+        "require": "./node.cjs"
+      },
+      "browser": "./browser.js",
+      "default": "./browser.js"
+    },
+    "./node": {
+      "import": "./node.js",
+      "require": "./node.cjs"
+    },
+    "./browser": "./browser.js",
+    "./wasm": "./reirin-sdk.js",
+    "./mcp": "./mcp.js",
+    "./skills": "./skills.js",
+    "./skills/node": "./skills-node.js"
+  },
+  "files": [
+    "browser.js",
+    "node.js",
+    "node.cjs",
+    "reirin-sdk.js",
+    "wasm-module.js",
+    "core-output.js",
+    "mcp.js",
+    "skills.js",
+    "skills-node.js",
+    "reirin-core.wasm",
+    "reirin-term.wasm",
+    "*.node",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "Apache-2.0"
+}

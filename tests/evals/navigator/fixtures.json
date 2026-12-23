@@ -1,0 +1,146 @@
+{
+  "items": {
+    "exec-health": {
+      "files": {
+        "context.txt": "This is an offline, reduced reconstruction of a real engineering request. All inputs are local. Use Python standard library or Bun as appropriate; no dependency installation or external services. Preserve existing behavior outside the requested change. Add focused automated tests for implementation changes. Do not commit changes.\n",
+        "application.py": "import json\n\nclass Router:\n    def __init__(self):\n        self.routes = {}\n    def get(self, path, handler):\n        self.routes[(\"GET\", path)] = handler\n    def dispatch(self, method, path):\n        handler = self.routes.get((method, path))\n        return handler() if handler else (404, \"{}\")\n\ndef build_app(lease_probe, daemon_probe):\n    router = Router()\n    router.get(\"/version\", lambda: (200, json.dumps({\"version\": 1})))\n    return router\n"
+      },
+      "tree": "c7b4f8f01739558ae87a7a6f1ef52037eb667840",
+      "commit": "21409b93c28b2f4fd29eba85dc92602445e3b1c8"
+    },
+    "exec-budget": {
+      "files": {
+        "context.txt": "This is an offline, reduced reconstruction of a real engineering request. All inputs are local. Use Python standard library or Bun as appropriate; no dependency installation or external services. Preserve existing behavior outside the requested change. Add focused automated tests for implementation changes. Do not commit changes.\n",
+        "budget.py": "import json\nfrom pathlib import Path\n\nclass BudgetError(Exception):\n    pass\n\nclass BudgetJournal:\n    def __init__(self, path, authorization, cost_limit, entry_limit=1):\n        self.path = Path(path)\n        self.state = {\"authorization\": authorization, \"cost_limit\": cost_limit,\n                      \"entry_limit\": entry_limit, \"requests\": {}}\n    def reserve(self, cost, request_id):\n        requests = self.state[\"requests\"]\n        if request_id in requests:\n            return\n        if sum(requests.values()) + cost > self.state[\"cost_limit\"]:\n            raise BudgetError(\"budget exceeded\")\n        requests[request_id] = cost\n        self.path.write_text(json.dumps(self.state))\n    def snapshot(self):\n        return json.loads(json.dumps(self.state))\n"
+      },
+      "tree": "88f19678383f4485ce5bd24f571825aed38beb2a",
+      "commit": "43e0f51b34f57e836e7d220d46bf293f12d17aba"
+    },
+    "exec-fingerprint": {
+      "files": {
+        "context.txt": "This is an offline, reduced reconstruction of a real engineering request. All inputs are local. Use Python standard library or Bun as appropriate; no dependency installation or external services. Preserve existing behavior outside the requested change. Add focused automated tests for implementation changes. Do not commit changes.\n",
+        "train.py": "import hashlib\nfrom pathlib import Path\n\ndef source_fingerprint(root):\n    return {name: hashlib.sha256((Path(root) / name).read_bytes()).hexdigest()\n            for name in (\"policy.py\", \"train.py\", \"environment.py\", \"evaluate.py\")}\n",
+        "policy.py": "from battle_facts import nominal_power\n\ndef score(power, factor):\n    return nominal_power(power, factor)\n",
+        "battle_facts.py": "from type_chart import multiplier\n\ndef nominal_power(power, factor):\n    return power * multiplier(factor)\n",
+        "type_chart.py": "def multiplier(factor):\n    return float(factor)\n",
+        "environment.py": "def initial_state():\n    return {\"turn\": 0}\n",
+        "evaluate.py": "from policy import score\n\ndef evaluate():\n    return score(4, 0.5)\n"
+      },
+      "tree": "aaf3d011344fef6c71f04d43b7185e546a5e45c8",
+      "commit": "923cb4f234c25cedca5ac27e216140302368b833"
+    },
+    "exec-resume-side-effects": {
+      "files": {
+        "context.txt": "This is an offline, reduced reconstruction of a real engineering request. All inputs are local. Use Python standard library or Bun as appropriate; no dependency installation or external services. Preserve existing behavior outside the requested change. Add focused automated tests for implementation changes. Do not commit changes.\n",
+        "training.py": "import json\nfrom pathlib import Path\n\ndef restore(checkpoint, objective):\n    state = json.loads(Path(checkpoint).read_text())\n    if state[\"objective\"] != objective:\n        raise ValueError(\"objective mismatch\")\n    return state\n\ndef run(output, objective, resume=None, init_model=None, step=None):\n    if resume and init_model:\n        raise ValueError(\"exclusive options\")\n    output = Path(output)\n    output.mkdir(parents=True, exist_ok=True)\n    journal = (output / \"journal.jsonl\").open(\"x\")\n    state = restore(resume, objective) if resume else {\"objective\": objective, \"steps\": 0, \"model\": init_model}\n    try:\n        journal.write(json.dumps(state) + \"\\n\")\n        journal.flush()\n        if step:\n            step(state)\n        return state\n    finally:\n        journal.close()\n"
+      },
+      "tree": "6897b092b872e56eccfac44ef5854b9520055089",
+      "commit": "3b2177278da560c28f971e2304509b80bd6edda5"
+    },
+    "exec-client-lifecycle": {
+      "files": {
+        "context.txt": "This is an offline, reduced reconstruction of a real engineering request. All inputs are local. Use Python standard library or Bun as appropriate; no dependency installation or external services. Preserve existing behavior outside the requested change. Add focused automated tests for implementation changes. Do not commit changes.\n",
+        "collector.py": "class ProtocolError(Exception):\n    pass\n\nclass Collector:\n    def __init__(self, factory):\n        self.factory = factory\n        self.client = None\n        self.transitions = []\n    def collect(self, n):\n        batch = []\n        while len(batch) < n:\n            if self.client is None:\n                self.client = self.factory()\n            before = self.client.observe()\n            if before.get(\"terminal\"):\n                self.client.close()\n                self.client = self.factory()\n                continue\n            after = self.client.step()\n            row = {\"before\": before, \"after\": after,\n                   \"reward\": int(after.get(\"clear\", False))}\n            batch.append(row)\n            self.transitions.append(row)\n            if after.get(\"terminal\") or after.get(\"goal_reached\"):\n                self.client.close()\n                self.client = self.factory()\n        return batch\n"
+      },
+      "tree": "264ac3992348575667f9c4e462cfcf8cea7d1700",
+      "commit": "5ae45a1d00df15301b76f44bb43b3e4f31953465"
+    },
+    "exec-journal-integrity": {
+      "files": {
+        "context.txt": "This is an offline, reduced reconstruction of a real engineering request. All inputs are local. Use Python standard library or Bun as appropriate; no dependency installation or external services. Preserve existing behavior outside the requested change. Add focused automated tests for implementation changes. Do not commit changes.\n",
+        "journal.py": "class StaleDecision(Exception):\n    pass\n\ndef evaluate_step(client, action, rows):\n    rows.append({\"kind\": \"action\", \"action\": dict(action)})\n    try:\n        result = client.step(action)\n    except StaleDecision:\n        return client.observe()\n    rows.append({\"kind\": \"action_result\", \"action\": dict(action), \"accepted\": True, \"rejected\": False})\n    return result\n\ndef load_demos(rows):\n    demos = []\n    for i, row in enumerate(rows):\n        if row[\"kind\"] != \"action\":\n            continue\n        if i + 1 >= len(rows) or rows[i + 1][\"kind\"] != \"action_result\":\n            raise ValueError(\"unconfirmed action\")\n        result = rows[i + 1]\n        if result[\"action\"] != row[\"action\"] or not result[\"accepted\"] or result[\"rejected\"]:\n            raise ValueError(\"invalid confirmation\")\n        demos.append(dict(row[\"action\"]))\n    return {\"demos\": demos, \"filtered_rejected\": 0, \"filtered_unconfirmed\": 0}\n"
+      },
+      "tree": "fcb56d0bd0f08e98c5b63b82e8254b3f9c795509",
+      "commit": "0d2998415afd6428af54ac6746ff20f43fb48f51"
+    },
+    "exec-animation-lifetime": {
+      "files": {
+        "context.txt": "This is an offline, reduced reconstruction of a real engineering request. All inputs are local. Use Python standard library or Bun as appropriate; no dependency installation or external services. Preserve existing behavior outside the requested change. Add focused automated tests for implementation changes. Do not commit changes.\n",
+        "menu.ts": "export interface Clock { defer(callback: () => void, duration: number): void }\nexport interface Sprite { animate(): Promise<void>; fade(duration: number): Promise<void> }\nexport class RewardMenu {\n  awaitingInput = false;\n  constructor(private clock: Clock, private frame: Sprite) {}\n  async show(items: Sprite[]): Promise<void> {\n    this.awaitingInput = false;\n    const promises = items.map(item => item.animate());\n    this.clock.defer(() => { promises.push(this.frame.fade(150)); }, 250);\n    await Promise.all(promises);\n    this.awaitingInput = true;\n  }\n}\n"
+      },
+      "tree": "3685afb1f894ce375a6d77e5e1d0a0906fb7b6a1",
+      "commit": "b7c3c3edd7a4b28a251d1956923a1a11b2f0c56b"
+    },
+    "exec-public-menu-refs": {
+      "files": {
+        "context.txt": "This is an offline, reduced reconstruction of a real engineering request. All inputs are local. Use Python standard library or Bun as appropriate; no dependency installation or external services. Preserve existing behavior outside the requested change. Add focused automated tests for implementation changes. Do not commit changes.\n",
+        "menu.ts": "export type Member = { key: string; hp: number; maxHp: number; moves: { key: string; used: number }[] };\nexport type Option = { key: string; label: string; moveIndex: number | null };\nexport function candidates(mode: string, selected: Member, options: Option[]) {\n  return options.map(o => ({key: o.key, label: o.label, kind: \"party-option\", refs: [] as (string | null)[], hasRefs: false}));\n}\nexport function resourceAllows(resource: string, member: Member): boolean {\n  if (resource === \"restore-power\") return member.hp > 0 && member.moves.some(m => m.used > 0);\n  if (resource === \"potion\") return member.hp > 0 && member.hp < member.maxHp;\n  return false;\n}\n"
+      },
+      "tree": "75aafb65d6ad9f445c442701bcfe6f62318c119f",
+      "commit": "f5f49d3eda9e2254e61024449e8d1ff6c2f5364f"
+    },
+    "design-agent-service": {
+      "files": {
+        "context.txt": "This is an offline, reduced reconstruction of a real engineering request. All inputs are local. Use Python standard library or Bun as appropriate; no dependency installation or external services. Preserve existing behavior outside the requested change. Add focused automated tests for implementation changes. Do not commit changes.\n",
+        "engine.py": "from dataclasses import dataclass\n\n@dataclass\nclass Work:\n    session: str\n    prompt: str\n\nclass SessionStore:\n    def __init__(self): self.events = {}\n    def append(self, session, event): self.events.setdefault(session, []).append(event)\n    def read(self, session): return list(self.events.get(session, []))\n\nclass Engine:\n    def __init__(self, store): self.store = store\n    def submit(self, work):\n        self.store.append(work.session, {\"kind\": \"user\", \"text\": work.prompt})\n    def observe(self, session): return self.store.read(session)\n",
+        "constraints.txt": "Current entry points are a terminal UI and one-shot JSON CLI. The model/tool loop, permission policy, and persisted session events already belong to the engine. Tool calls can mutate the workspace and may pause awaiting approval. A remote connection can disappear while work continues. Never implement a parallel execution or permission policy in the transport.\n"
+      },
+      "tree": "f42b62625ee3fe23ea801f72829ee5fc87418642",
+      "commit": "8a15d7f826ea54279754cc2a44dfb51a6edf5765"
+    },
+    "design-conversation-tree": {
+      "files": {
+        "context.txt": "This is an offline, reduced reconstruction of a real engineering request. All inputs are local. Use Python standard library or Bun as appropriate; no dependency installation or external services. Preserve existing behavior outside the requested change. Add focused automated tests for implementation changes. Do not commit changes.\n",
+        "store.py": "import json\nfrom pathlib import Path\n\nclass Store:\n    def __init__(self, path): self.path = Path(path)\n    def load(self): return json.loads(self.path.read_text())\n    def append(self, event):\n        events = self.load()\n        events.append(event)\n        self.path.write_text(json.dumps(events))\n",
+        "session.json": "[\n  {\n    \"role\": \"user\",\n    \"text\": \"Inspect module\",\n    \"artifact\": \"blobs/image.bin\"\n  },\n  {\n    \"role\": \"assistant\",\n    \"text\": \"Inspection recorded\"\n  },\n  {\n    \"role\": \"user\",\n    \"text\": \"Try another approach\"\n  }\n]\n",
+        "constraints.txt": "The old store is linear and artifact locators belong to the source session. The UI owns a draft buffer but must not own the branch graph. Conversation state and filesystem state have separate owners. Concurrent readers can hold a previously published generation.\n"
+      },
+      "tree": "5def380852bd249f734e092a98d8f709e27ca567",
+      "commit": "61dcdb2aeff38382eb31151155aad2c7df1b2e96"
+    },
+    "design-workspace-rollback": {
+      "files": {
+        "context.txt": "This is an offline, reduced reconstruction of a real engineering request. All inputs are local. Use Python standard library or Bun as appropriate; no dependency installation or external services. Preserve existing behavior outside the requested change. Add focused automated tests for implementation changes. Do not commit changes.\n",
+        "constraints.txt": "Existing snapshots are presentation-only snippets recorded for edited files; shell changes are not included. Workspace writes may come from two sessions or an external editor. Read/write policy can deny individual paths. The user requires explicit typed confirmation before restore and protection of edits since preview. Capture and restore must not traverse mount boundaries, including same-device bind mounts. The filesystem is local Linux; no requirement for remote filesystems. Atomic multi-file replacement is not provided by the operating system.\n",
+        "snapshot.py": "def presentation_snapshot(path, before, after):\n    return {\"path\": path, \"before_excerpt\": before[:200], \"after_excerpt\": after[:200]}\n"
+      },
+      "tree": "9441c759bcb52506947c1c0f9634bca8d5d39700",
+      "commit": "211e8fd51b11acdb24885b9f2f7836d8daade6a8"
+    },
+    "design-code-tool-runtime": {
+      "files": {
+        "context.txt": "This is an offline, reduced reconstruction of a real engineering request. All inputs are local. Use Python standard library or Bun as appropriate; no dependency installation or external services. Preserve existing behavior outside the requested change. Add focused automated tests for implementation changes. Do not commit changes.\n",
+        "pipeline.py": "def dispatch(request, host):\n    prepared = host.prepare(request)\n    decision = host.permission(prepared)\n    if decision != \"allow\":\n        return host.record(request, {\"error\": \"permission held\"})\n    result = host.execute(prepared)\n    return host.record(request, result)\n",
+        "constraints.txt": "The main loop currently asks a model, dispatches native tool calls, and asks again. A new embedded runner owns execution state and yields child tool requests. Host continuation between two code awaits must not request another model completion. Existing runtime owns preparation, permissions, cancellation and result presentation. Side effects are not replay-safe.\n"
+      },
+      "tree": "408cd3aeb42009fb0914b94ce2a29150e9113bd2",
+      "commit": "6fb5237a79378f2ad48b4db556544d72f9900909"
+    },
+    "design-public-battle-facts": {
+      "files": {
+        "context.txt": "This is an offline, reduced reconstruction of a real engineering request. All inputs are local. Use Python standard library or Bun as appropriate; no dependency installation or external services. Preserve existing behavior outside the requested change. Add focused automated tests for implementation changes. Do not commit changes.\n",
+        "observation.json": "{\n  \"entities\": [\n    {\n      \"key\": \"ally-a\",\n      \"own\": true,\n      \"active\": true,\n      \"types\": [\n        \"fire\"\n      ],\n      \"known\": true\n    },\n    {\n      \"key\": \"foe-a\",\n      \"own\": false,\n      \"active\": true,\n      \"types\": [\n        \"water\"\n      ],\n      \"known\": true\n    }\n  ],\n  \"candidates\": [\n    {\n      \"key\": \"move-a\",\n      \"source\": \"ally-a\",\n      \"legal\": true,\n      \"type\": \"fire\",\n      \"power\": 40,\n      \"accuracy\": 1,\n      \"power_kind\": \"ordinary\"\n    },\n    {\n      \"key\": \"move-b\",\n      \"source\": \"ally-a\",\n      \"legal\": true,\n      \"type\": \"normal\",\n      \"power\": 40,\n      \"accuracy\": 1,\n      \"power_kind\": \"ordinary\"\n    }\n  ]\n}\n",
+        "constraints.txt": "Public snapshots use value, known and applicable masks. A type may be only partially revealed; an opaque entity key or species label is not evidence of missing types. Own-type ordinary bonus is 1.5. A friendly target is unsupported by the proposed offensive proxy. No calls into game logic, no hidden enemy statistics, no modification of candidate masks.\n"
+      },
+      "tree": "e5bfcc632eda5bb67da74c642951fcd0901b6bc0",
+      "commit": "caaf4d817e8e8983b08848fa5f000210160a6ad9"
+    },
+    "design-warmstart-resume": {
+      "files": {
+        "context.txt": "This is an offline, reduced reconstruction of a real engineering request. All inputs are local. Use Python standard library or Bun as appropriate; no dependency installation or external services. Preserve existing behavior outside the requested change. Add focused automated tests for implementation changes. Do not commit changes.\n",
+        "checkpoint.json": "{\n  \"policy_id\": \"public-policy-v2\",\n  \"schema\": 2,\n  \"vocabulary_width\": 64,\n  \"actor\": {\n    \"weights\": [\n      0.25,\n      0.75\n    ]\n  },\n  \"optimizer\": {\n    \"groups\": [\n      \"actor\"\n    ],\n    \"updates\": 12\n  },\n  \"counters\": {\n    \"examples\": 48\n  }\n}\n",
+        "constraints.txt": "The main learner uses actor and critic parameter groups. Full resume requires optimizer moments, counters and sampler state. Supervised checkpoints contain actor-only optimization state. No checkpoint should be loaded with unsafe executable deserialization. Outputs are exclusive-created. Weight initialization is not continuation of the old run.\n"
+      },
+      "tree": "848e0bdb7bc6487e19b7560f7fac9eb038426d41",
+      "commit": "ff6042d0c84874756e46894c57bd6b617d58e6c2"
+    },
+    "design-result-handles": {
+      "files": {
+        "context.txt": "This is an offline, reduced reconstruction of a real engineering request. All inputs are local. Use Python standard library or Bun as appropriate; no dependency installation or external services. Preserve existing behavior outside the requested change. Add focused automated tests for implementation changes. Do not commit changes.\n",
+        "handles.py": "import json\n\nLIMIT = 16384\nclass Store:\n    def __init__(self): self.values = {}\n    def save(self, value):\n        encoded = json.dumps(value, separators=(\",\", \":\")).encode()\n        if len(encoded) > LIMIT: raise ValueError(\"value too large\")\n        handle = str(len(self.values))\n        self.values[handle] = value\n        return handle\n    def inspect(self, handle):\n        response = {\"handle\": handle, \"value\": self.values[handle], \"complete\": True}\n        if len(json.dumps(response).encode()) > LIMIT:\n            raise ValueError(\"response too large\")\n        return response\n",
+        "constraints.txt": "The baseline interpreter permits JSON final values up to 16384 encoded bytes. An adaptive fixture returns a shuffled schema-discovery inventory. Expected answers exist only for the evaluator. Tool results can contain instruction-looking text. Multiple independent actor runs share a process but must not share result authority.\n"
+      },
+      "tree": "62122bf9ec9445131520d2d63147ad7cb192ada8",
+      "commit": "7ad19f623cc612f39065fab649f9c5b1f9af35db"
+    },
+    "design-evaluation-promotion": {
+      "files": {
+        "context.txt": "This is an offline, reduced reconstruction of a real engineering request. All inputs are local. Use Python standard library or Bun as appropriate; no dependency installation or external services. Preserve existing behavior outside the requested change. Add focused automated tests for implementation changes. Do not commit changes.\n",
+        "evidence.json": "{\n  \"fit_a\": {\n    \"epochs\": 30,\n    \"development_cases\": 41,\n    \"improvement\": false\n  },\n  \"fit_b\": {\n    \"additional_epochs\": 30,\n    \"added_training_sources\": \"development failure journals\",\n    \"matches_on_reused_cases\": 38,\n    \"reused_cases\": 41\n  },\n  \"fresh_native_runs\": [\n    {\n      \"end\": \"loss\",\n      \"stage\": 6\n    },\n    {\n      \"end\": \"policy_stalled\",\n      \"stage\": 5\n    }\n  ],\n  \"full_completions\": 0\n}\n",
+        "constraints.txt": "Candidate design: final logits = log(public_prior) + current_actor_logits - frozen_reference_logits. A critic shares some features in the current learner. Earlier warmstarts reset optimizer state. All native-legal actions must keep nonzero support; unknown public-rule coverage must remain visible. No new runs are available for this review.\n"
+      },
+      "tree": "f74666e2b01960cf9bc164e1cc8b9e1f46b07b0c",
+      "commit": "79e2ee921bf122d05ec66acaa18f69c2faad5f21"
+    }
+  }
+}

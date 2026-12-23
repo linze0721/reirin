@@ -1,0 +1,207 @@
+const std = @import("std");
+const telemetry = @import("../../core/telemetry/telemetry.zig");
+const frame_layout = @import("frame_layout.zig");
+const frame_scroll_plan = @import("frame_scroll_plan.zig");
+
+pub const CandidatePreparation = struct {
+    inline_advance_rows: u16,
+    occupied_transcript_rows: u16,
+};
+
+pub const CandidateResolution = struct {
+    occupied_transcript_rows: u16,
+};
+
+pub const FramePlan = struct {
+    layout: frame_layout.FrameLayout,
+    scroll_plan: frame_scroll_plan.FrameScrollPlan,
+};
+
+pub fn solve(
+    comptime Context: type,
+    ctx: *Context,
+    input: frame_layout.SolveInput,
+    prepare_candidate: *const fn (*Context, frame_layout.FrameLayout) anyerror!CandidatePreparation,
+    resolve_candidate: *const fn (*Context, frame_layout.FrameLayout, frame_scroll_plan.FrameScrollPlan) anyerror!CandidateResolution,
+) !FramePlan {
+    var release_floor_rows: u16 = 0;
+    var candidate_input = input;
+    var previous_candidate: ?struct {
+        owned_top: u16,
+        effective_transcript_rows: u16,
+    } = null;
+    var iteration: usize = 0;
+
+    while (true) {
+        iteration += 1;
+        const layout_release = frame_layout.solveWithPreservedRowRelease(candidate_input, release_floor_rows);
+        const candidate = layout_release.layout;
+        if (previous_candidate) |previous| {
+            const owner_released = candidate.owned_top < previous.owned_top;
+            const extent_reduced = candidate_input.transcript.natural_visual_rows < previous.effective_transcript_rows;
+            if (candidate.owned_top > previous.owned_top or
+                candidate_input.transcript.natural_visual_rows > previous.effective_transcript_rows or
+                (!owner_released and !extent_reduced))
+            {
+                return error.InvalidFrameScrollPlan;
+            }
+        }
+        const preparation = try prepare_candidate(ctx, candidate);
+        const scroll_plan = frame_scroll_plan.merge(
+            candidate_input.terminal.rows,
+            candidate_input.owned_top,
+            layout_release.released_rows,
+            preparation.inline_advance_rows,
+        );
+        const prepared_projection_is_shorter = preparation.occupied_transcript_rows > 0 and
+            preparation.occupied_transcript_rows < candidate.transcript_area.height();
+        const resolution = if (prepared_projection_is_shorter)
+            CandidateResolution{ .occupied_transcript_rows = preparation.occupied_transcript_rows }
+        else
+            try resolve_candidate(ctx, candidate, scroll_plan);
+        telemetry.log(
+            .debug,
+            "frame_layout",
+            .{},
+            "fixed_point iteration={d} requested_release={d} requested_inline={d} emitted_scroll={d} remaining_inline={d} prior_owned_top={d} post_scroll_owned_top={d}",
+            .{
+                iteration,
+                scroll_plan.requested_release_rows,
+                scroll_plan.requested_inline_advance_rows,
+                scroll_plan.terminal_scroll_rows,
+                scroll_plan.remaining_inline_advance_rows,
+                scroll_plan.prior_owned_top,
+                scroll_plan.post_scroll_owned_top,
+            },
+        );
+        const projection_is_shorter = resolution.occupied_transcript_rows > 0 and
+            resolution.occupied_transcript_rows < candidate.transcript_area.height();
+        if (candidate.owned_top == scroll_plan.post_scroll_owned_top and !projection_is_shorter) {
+            return .{
+                .layout = candidate,
+                .scroll_plan = scroll_plan,
+            };
+        }
+        previous_candidate = .{
+            .owned_top = candidate.owned_top,
+            .effective_transcript_rows = candidate_input.transcript.natural_visual_rows,
+        };
+        if (projection_is_shorter) {
+            candidate_input.transcript.natural_visual_rows = resolution.occupied_transcript_rows;
+        }
+        release_floor_rows = scroll_plan.preserved_release_rows;
+    }
+}
+
+const FixedPointTestContext = struct {
+    inline_advance_rows: u16 = 0,
+    prepared_occupied_rows: ?u16 = null,
+    resolved_occupied_rows: ?u16 = null,
+
+    fn prepareCandidate(
+        self: *FixedPointTestContext,
+        layout: frame_layout.FrameLayout,
+    ) !CandidatePreparation {
+        return .{
+            .inline_advance_rows = self.inline_advance_rows,
+            .occupied_transcript_rows = self.prepared_occupied_rows orelse layout.transcript_area.height(),
+        };
+    }
+
+    fn resolveCandidate(
+        self: *FixedPointTestContext,
+        layout: frame_layout.FrameLayout,
+        _: frame_scroll_plan.FrameScrollPlan,
+    ) !CandidateResolution {
+        return .{
+            .occupied_transcript_rows = self.resolved_occupied_rows orelse layout.transcript_area.height(),
+        };
+    }
+};
+
+fn fixedPointTestInput(
+    terminal_rows: u16,
+    owned_top: u16,
+    transcript_rows: u16,
+    footer_rows: u16,
+) frame_layout.SolveInput {
+    return .{
+        .terminal = .{
+            .rows = terminal_rows,
+            .cols = 80,
+            .content_bottom = terminal_rows -| 4,
+            .divider_top_row = terminal_rows -| 3,
+            .input_row = terminal_rows -| 2,
+            .divider_bottom_row = terminal_rows -| 1,
+            .hint_row = terminal_rows,
+        },
+        .owned_top = owned_top,
+        .footer = .{
+            .natural_rows = footer_rows,
+            .min_rows = footer_rows,
+            .max_rows = footer_rows,
+        },
+        .transcript = .{ .natural_visual_rows = transcript_rows },
+    };
+}
+
+fn solveFixedPointForTest(
+    ctx: *FixedPointTestContext,
+    input: frame_layout.SolveInput,
+) !FramePlan {
+    return solve(
+        FixedPointTestContext,
+        ctx,
+        input,
+        FixedPointTestContext.prepareCandidate,
+        FixedPointTestContext.resolveCandidate,
+    );
+}
+
+test "frame fixed point releases footer only growth" {
+    var ctx = FixedPointTestContext{};
+    const fixed_point = try solveFixedPointForTest(&ctx, fixedPointTestInput(12, 8, 0, 6));
+
+    try std.testing.expectEqual(@as(u16, 7), fixed_point.layout.owned_top);
+    try std.testing.expectEqual(@as(u16, 1), fixed_point.scroll_plan.preserved_release_rows);
+    try std.testing.expectEqual(@as(u16, 0), fixed_point.scroll_plan.requested_inline_advance_rows);
+}
+
+test "frame fixed point releases preserved rows before inline advancement" {
+    var ctx = FixedPointTestContext{ .inline_advance_rows = 3 };
+    const fixed_point = try solveFixedPointForTest(&ctx, fixedPointTestInput(12, 5, 1, 3));
+
+    try std.testing.expectEqual(@as(u16, 1), fixed_point.layout.owned_top);
+    try std.testing.expectEqual(@as(u16, 7), fixed_point.scroll_plan.terminal_scroll_rows);
+}
+
+test "frame fixed point compacts a same-owner prepared projection" {
+    var ctx = FixedPointTestContext{ .prepared_occupied_rows = 9 };
+    const fixed_point = try solveFixedPointForTest(&ctx, fixedPointTestInput(20, 1, 15, 4));
+
+    try std.testing.expectEqual(frame_layout.FrameRect{ .top = 1, .bottom = 9 }, fixed_point.layout.transcript_area);
+    try std.testing.expectEqual(@as(u16, 10), fixed_point.layout.footer_area.top);
+    try std.testing.expectEqual(@as(u16, 0), fixed_point.scroll_plan.requested_inline_advance_rows);
+}
+
+test "frame fixed point resolves final extent after merging scroll plan" {
+    var ctx = FixedPointTestContext{
+        .inline_advance_rows = 3,
+        .resolved_occupied_rows = 9,
+    };
+    const fixed_point = try solveFixedPointForTest(
+        &ctx,
+        fixedPointTestInput(20, 1, 15, 4),
+    );
+
+    try std.testing.expectEqual(@as(u16, 9), fixed_point.layout.transcript_area.height());
+}
+
+test "frame fixed point eager row one path never requests progressive release" {
+    var ctx = FixedPointTestContext{};
+    const fixed_point = try solveFixedPointForTest(&ctx, fixedPointTestInput(12, 1, 12, 6));
+
+    try std.testing.expectEqual(@as(u16, 1), fixed_point.layout.owned_top);
+    try std.testing.expectEqual(@as(u16, 0), fixed_point.scroll_plan.requested_release_rows);
+    try std.testing.expectEqual(@as(u16, 0), fixed_point.scroll_plan.preserved_release_rows);
+}

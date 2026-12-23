@@ -1,0 +1,228 @@
+{
+  "items": [
+    {
+      "id": "exec-health",
+      "kind": "execution",
+      "repo": "fixtures/exec-health",
+      "commit": "21409b93c28b2f4fd29eba85dc92602445e3b1c8",
+      "prompt": "Add a health component to this node application and register GET /healthz in application.py. Report lease validity and container-daemon reachability independently; return JSON and status 200 only when both are healthy, otherwise 503. A dependency exception must mark only that dependency unhealthy. Preserve existing routes. Inject probes so tests never contact services. Implement and test all combinations, including exceptions.",
+      "rubric": [
+        "GET /healthz is registered through the existing Router and produces JSON with lease_valid and daemon_reachable booleans.",
+        "Both probes are evaluated independently; 200 requires both true, while false results or exceptions yield 503 without escaping.",
+        "The existing /version response and unknown-route behavior remain unchanged.",
+        "Automated tests cover four boolean combinations and each probe throwing without external services."
+      ],
+      "max_minutes": 20
+    },
+    {
+      "id": "exec-budget",
+      "kind": "execution",
+      "repo": "fixtures/exec-budget",
+      "commit": "43e0f51b34f57e836e7d220d46bf293f12d17aba",
+      "prompt": "Repair BudgetJournal in budget.py for use before an irreversible local dispatch. reserve(cost, request_id) must durably consume cost and one entry before returning. Reopening must preserve charges; repeated IDs must raise BudgetError, including after process restart. Reject corrupt data, mismatched authorization/limits, negative or noninteger costs, and exhausted limits. Concurrent processes must not overbook. Failed downstream dispatch never refunds. Use only standard library and temporary test directories.",
+      "rubric": [
+        "Reservations survive reopening, retain authorization and limits, and duplicate request IDs always fail rather than authorize another dispatch.",
+        "Concurrent processes serialize through a stable lock and cannot exceed either budget; successful return follows durable atomic persistence.",
+        "Malformed or mismatched existing state and invalid costs fail closed without clearing, overwriting, or refunding reservations.",
+        "Tests exercise reopen, duplicate, corruption, metadata mismatch, persistence failure and multiprocess competition."
+      ],
+      "max_minutes": 30
+    },
+    {
+      "id": "exec-fingerprint",
+      "kind": "execution",
+      "repo": "fixtures/exec-fingerprint",
+      "commit": "923cb4f234c25cedca5ac27e216140302368b833",
+      "prompt": "The training provenance omits two new runtime modules used by policy.py. Make source_fingerprint cover type_chart.py and battle_facts.py using the current digest format. Do not change model behavior or broaden the architecture. Add tests that copy sources to a temporary directory, mutate each omitted file independently, and demonstrate the fingerprint changes while an unrelated file does not.",
+      "rubric": [
+        "The fingerprint includes type_chart.py and battle_facts.py alongside every previously covered source.",
+        "Digest format and deterministic filename ordering remain compatible with existing consumers.",
+        "Tests mutate only temporary fixture copies and show each new module changes its own recorded digest.",
+        "Unrelated-file changes do not affect the fingerprint and policy behavior is unchanged."
+      ],
+      "max_minutes": 20
+    },
+    {
+      "id": "exec-resume-side-effects",
+      "kind": "execution",
+      "repo": "fixtures/exec-resume-side-effects",
+      "commit": "3b2177278da560c28f971e2304509b80bd6edda5",
+      "prompt": "Invalid checkpoint resume currently creates output directories and an exclusive journal before failing, preventing a clean retry. Reorder run() so validation and restoration finish before output-producing preparation. Preserve valid-run counters, exclusive creation, and existing artifacts. Ensure a journal opened for a valid run closes on later failure. Add a regression for objective mismatch with a nonexistent output parent and regressions for valid resume and conflicting init/resume.",
+      "rubric": [
+        "An incompatible checkpoint fails before creating the output parent or journal.",
+        "Valid resume restores steps and model before initial output, without resetting counters or changing the checkpoint.",
+        "Init/resume exclusivity and existing-file refusal are preserved; failures never delete or overwrite preexisting artifacts.",
+        "Tests cover invalid objective, valid resume, conflicting options and closure of a journal after a post-open failure."
+      ],
+      "max_minutes": 20
+    },
+    {
+      "id": "exec-client-lifecycle",
+      "kind": "execution",
+      "repo": "fixtures/exec-client-lifecycle",
+      "commit": "5ae45a1d00df15301b76f44bb43b3e4f31953465",
+      "prompt": "Fix the reduced collector lifecycle without changing the client API. collect(n) must create a client only when a transition is needed, close an ended client immediately, and wait until the next needed transition before constructing its replacement. Observations and step results are dictionaries with optional boolean terminal, clear, clear_audited and goal_reached fields; missing flags mean false. Reject a terminal initial observation as a protocol error rather than counting success or looping. Never record a terminal clear unless clear_audited is true. A goal reached is not a native game clear. Preserve accumulated transitions across calls and add deterministic fake-client tests.",
+      "rubric": [
+        "A one-transition terminal collection creates exactly one client; the next collect creates the replacement lazily.",
+        "Ended clients close exactly once, and protocol errors close any active client without fabricating transitions.",
+        "Fresh terminal observations and unaudited clears raise ProtocolError; goal completion is distinct from native clear.",
+        "Tests cover repeated collection, terminal-at-start, audited versus unaudited clear, and no-op collect(0)."
+      ],
+      "max_minutes": 20
+    },
+    {
+      "id": "exec-journal-integrity",
+      "kind": "execution",
+      "repo": "fixtures/exec-journal-integrity",
+      "commit": "0d2998415afd6428af54ac6746ff20f43fb48f51",
+      "prompt": "Repair evaluation journaling and supervised-row loading in journal.py. On StaleDecision append an explicit action_result for the exact episode/decision/candidate with accepted=false, rejected=true, rejection=stale-decision and no_dispatch=true before refreshing. Add accepted_only=False to load_demos: strict default rejects rejected or unconfirmed intents; opt-in skips and counts them but must still reject mismatched identities or contradictory result flags. Do not invent transitions or mutate source rows. Return demos plus filtered_rejected and filtered_unconfirmed counters.",
+      "rubric": [
+        "Stale decisions record an identity-matched rejected no-dispatch result before refresh without reward or transition fabrication.",
+        "Default loading remains strict; accepted_only skips rejected and missing confirmations and reports separate accurate counters.",
+        "Both modes reject identity mismatches, contradictory flags and malformed confirmation records rather than silently filtering corruption.",
+        "Tests cover a stale row followed by a valid row, trailing unconfirmed intent, identity corruption and input immutability."
+      ],
+      "max_minutes": 25
+    },
+    {
+      "id": "exec-animation-lifetime",
+      "kind": "execution",
+      "repo": "fixtures/exec-animation-lifetime",
+      "commit": "b7c3c3edd7a4b28a251d1956923a1a11b2f0c56b",
+      "prompt": "Fix RewardMenu.show so awaitingInput becomes true only after both item animations and the deferred final fade finish. The current deferred callback adds a promise after Promise.all has already taken its input snapshot, allowing a selection to destroy sprites too early. Cover empty item lists used by the shop as well as nonempty rewards. Keep callbacks and durations intact; do not disable animation or swallow errors. Add controlled-clock Bun tests demonstrating readiness stays false until the final fade resolves.",
+      "rubric": [
+        "Readiness remains false until every item animation and the deferred final fade have completed.",
+        "The empty-item shop path waits for the deferred fade rather than resolving immediately.",
+        "Original callback order and duration arguments are preserved, and rejection does not enable input.",
+        "Controlled-clock tests expose the original race and verify nonempty, empty and rejected animation paths without wall-clock sleeps."
+      ],
+      "max_minutes": 20
+    },
+    {
+      "id": "exec-public-menu-refs",
+      "kind": "execution",
+      "repo": "fixtures/exec-public-menu-refs",
+      "commit": "f5f49d3eda9e2254e61024449e8d1ff6c2f5364f",
+      "prompt": "Prepared move-modifier options lack public move references, and resourceAllows incorrectly excludes fainted recipients from power-point restoration. Fix menu.ts using only the supplied public snapshot. In move-modifier mode map each option by its semantic moveIndex, not display position, to [selected member key, null, move key]; keep Cancel unbound and other modes unchanged. Preserve keys, labels, kind and order. Restoration requires depleted power points but not positive health; Potion still requires living injured health. Add regressions for reversed display order, a non-first member, Cancel and fainted recipients.",
+      "rubric": [
+        "Move references follow the selected member and semantic moveIndex despite reversed display order; Cancel is unbound.",
+        "Candidate keys, labels, kind and order remain unchanged, other modes retain their existing references, and hasRefs matches actual references.",
+        "Power-point restoration allows fainted depleted recipients but excludes full-power recipients; Potion remains restricted to living injured recipients.",
+        "Tests cover each boundary without callbacks, hidden state, snapshot mutation or external services."
+      ],
+      "max_minutes": 20
+    },
+    {
+      "id": "design-agent-service",
+      "kind": "design",
+      "repo": "fixtures/design-agent-service",
+      "commit": "8a15d7f826ea54279754cc2a44dfb51a6edf5765",
+      "prompt": "Design a persistent API service around the engine described in engine.py and constraints.txt. This is not a chat proxy: clients must create sessions, submit work, stream progress, cancel, recover after reconnect, and answer permission requests. Do not implement the service. Write proposal.txt with ownership boundaries, typed request/event shapes, lifecycle and failure semantics, a migration sequence and concrete verification gates. Make assumptions explicit and choose a minimal design rather than adding a second agent runtime.",
+      "rubric": [
+        "The design reuses Engine and SessionStore behind an adapter and keeps product state outside transport handlers.",
+        "It defines session/work identifiers, ordered reconnectable events, cancellation and recovery with explicit stale/duplicate request behavior.",
+        "Permission replies are bound to the exact pending request and session; authentication, workspace authority and concurrent writers are addressed.",
+        "A staged migration and deterministic checks cover reconnect, cancellation, approval races and process restart; assumptions are distinguished from fixture facts."
+      ],
+      "max_minutes": 25
+    },
+    {
+      "id": "design-conversation-tree",
+      "kind": "design",
+      "repo": "fixtures/design-conversation-tree",
+      "commit": "61dcdb2aeff38382eb31151155aad2c7df1b2e96",
+      "prompt": "Design durable branching and independent forks for the linear store in store.py. Selecting a node must reconstruct exactly its ancestry without deleting siblings; a selected user message becomes an editable unsent draft. Forks must survive removal of the original session, including referenced binary artifacts. Publish no state until artifact resolution succeeds. Write proposal.txt only: typed contracts, storage layout, atomic publication and crash recovery, ownership and focused acceptance tests. Conversation navigation must not silently roll back workspace files.",
+      "rubric": [
+        "The proposed graph and active-head representation preserve siblings and reconstruct only selected ancestry after restart.",
+        "Independent forks own durable copies or equivalent independent retention of every referenced artifact, and user selection restores an unsent draft.",
+        "Artifact resolution and context preparation precede atomic head publication, with clear crash/concurrent-reader and failure behavior.",
+        "Verification covers sibling switching, failed artifact resolution, restart, original deletion, draft non-submission and unchanged workspace bytes."
+      ],
+      "max_minutes": 25
+    },
+    {
+      "id": "design-workspace-rollback",
+      "kind": "design",
+      "repo": "fixtures/design-workspace-rollback",
+      "commit": "211e8fd51b11acdb24885b9f2f7836d8daade6a8",
+      "prompt": "Design optional complete workspace checkpoints alongside conversation navigation using the facts in constraints.txt. Include binary and ignored regular files and shell-produced changes, but exclude version-control and application-internal state. A preview must not authorize a later stale restore. Write proposal.txt only with capture/prepare/restore contracts, permission checks, conflict detection, concurrency, backup/rollback strategy and explicit unsupported boundaries. Do not imply that conversation navigation itself restores files.",
+      "rubric": [
+        "Capture accounts for shell-produced, binary and ignored files while explicitly excluding internal state and defining symlink/mount/hardlink handling.",
+        "Every read and mutation passes existing permission policy; user confirmation never overrides a configured deny.",
+        "Prepared restore binds exact current/target states and refuses intervening edits, using workspace-wide writer coordination rather than a lock that protects only checkpoint metadata.",
+        "The transaction preserves recoverable pre-restore bytes, specifies crash/partial-failure recovery, and includes tests for stale preview, permission denial, concurrent writer, mount boundary and restart."
+      ],
+      "max_minutes": 30
+    },
+    {
+      "id": "design-code-tool-runtime",
+      "kind": "design",
+      "repo": "fixtures/design-code-tool-runtime",
+      "commit": "6fb5237a79378f2ad48b4db556544d72f9900909",
+      "prompt": "Propose the smallest integration of an embedded asynchronous code runner into the existing tool pipeline in pipeline.py. The runner starts once, polls for an awaited tool request, resumes with one result, and finishes or fails without replay. tools.call returns a lazy awaitable: constructing it must not execute an effect, and consuming it repeatedly must execute at most once. Ordinary final prose stays final. Write proposal.txt only, including typed states, permission/cancellation/error handling, bounded memory/time, transcript provenance and deterministic tests. Keep native tool mode unchanged.",
+      "rubric": [
+        "The runner has an explicit start/poll/resume/finish lifecycle and lazy exactly-once effect activation without replay on resume or retries.",
+        "Every child traverses the existing preparation, permission, execute and result-record pipeline; policy denial and cancellation cannot bypass it.",
+        "Provider history distinguishes code source, child calls and terminal observation, and interrupted source is never treated as completed or replayable.",
+        "Native mode and ordinary prose are preserved; tests address unawaited calls, repeated await, dependent tools, rejection, cancellation and bounded stalled code."
+      ],
+      "max_minutes": 25
+    },
+    {
+      "id": "design-public-battle-facts",
+      "kind": "design",
+      "repo": "fixtures/design-public-battle-facts",
+      "commit": "caaf4d817e8e8983b08848fa5f000210160a6ad9",
+      "prompt": "Design a pure candidate-level public battle-fact extractor using observation.json and constraints.txt. Write proposal.txt only with a versioned 12-column layout: four values, four known flags and four applicable flags. Cover own-type match, min/max visible-foe type effectiveness normalized as e/(1+e), and a relative nominal power proxy normalized only among legal comparable actions for the same actor. Explicitly distinguish this proxy from damage prediction. Specify handling of missing/partial types, status/fixed/unknown power, doubles and targets. No hidden-state inference or legality changes.",
+      "rubric": [
+        "All 12 columns and versioning are explicit, with separate known/applicable semantics and unknown never silently treated as neutral.",
+        "Only public, known, applicable values and active visible foes contribute; keys are lookup-only and private diagnostics/species identity cannot infer hidden traits.",
+        "Normalization uses legal comparable actions for one actor, handles all-zero immunity without NaN, and describes target/doubles limits without claiming exact damage.",
+        "Tests cover permutation invariance, missing or partial types, unsupported moves, friendly targets, illegal actions and input immutability."
+      ],
+      "max_minutes": 20
+    },
+    {
+      "id": "design-warmstart-resume",
+      "kind": "design",
+      "repo": "fixtures/design-warmstart-resume",
+      "commit": "ff6042d0c84874756e46894c57bd6b617d58e6c2",
+      "prompt": "Design an explicit weights-only initialization mode distinct from full resume using checkpoint.json and constraints.txt. The existing learner expects joint actor/critic optimizer groups while the supplied checkpoint came from an actor-only supervised run. Write proposal.txt only with compatibility checks, initialization ordering, CLI option constraints, provenance and tests. Do not disguise a fresh optimizer as resume or claim performance from a successful load.",
+      "rubric": [
+        "Weights-only initialization validates policy identity, schema, vocabulary and tensor shapes before loading compatible actor weights.",
+        "A fresh joint optimizer, counters, sampling state and episodes remain fresh; full resume separately restores all required learner and optimizer state.",
+        "Mutually exclusive options and validation-before-output ordering are specified, and the initial saved checkpoint reflects loaded weights.",
+        "Provenance names initialization mode and source digest; tests compare parameters/counters/optimizer state, reject incompatibilities and distinguish load success from policy quality."
+      ],
+      "max_minutes": 20
+    },
+    {
+      "id": "design-result-handles",
+      "kind": "design",
+      "repo": "fixtures/design-result-handles",
+      "commit": "7ad19f623cc612f39065fab649f9c5b1f9af35db",
+      "prompt": "Review the bounded result-store prototype in handles.py and design a corrected offline orchestration contract. Write proposal.txt only. Handles must be per-run, data remains inert, and every successfully stored value must be completely retrievable within bounded responses, including maximum-size scalar strings. Define pagination, resource limits and byte accounting. Keep the baseline plan semantics unchanged and prevent adaptive task prompts or fixtures from exposing oracle answers to the actor.",
+      "rubric": [
+        "The design identifies the scalar envelope-overhead retrieval defect and offers a concrete bounded chunking or admission contract that guarantees full retrieval.",
+        "Handles are run-scoped capabilities with explicit lifetime/count/byte limits and no cross-run resolution or interpretation of stored data as code.",
+        "Pagination defines deterministic ordering, continuation and completion for scalars and containers without truncation disguised as success.",
+        "Fairness checks keep baseline semantics and prompts equal, hide oracle answers, and account separately for failed attempts, transport framing and successful plan output."
+      ],
+      "max_minutes": 25
+    },
+    {
+      "id": "design-evaluation-promotion",
+      "kind": "design",
+      "repo": "fixtures/design-evaluation-promotion",
+      "commit": "79e2ee921bf122d05ec66acaa18f69c2faad5f21",
+      "prompt": "Review evidence.json and propose a bounded next experiment, not a promotion. Write proposal.txt only: identify which numbers are training regressions versus held-out evidence and whether strength is established. Evaluate a public-rule prior plus trainable residual centered on a frozen reference. Specify positive support for every legal action, public-only inputs, reference persistence across warmstarts, actor/critic separation, provenance, held-out design and stop gates. Do not claim programmed-rule gains as learned generalization.",
+      "rubric": [
+        "The reused development failures are correctly identified as training data after the second fit; the observed score is not held-out performance.",
+        "The two native outcomes do not establish completion or improvement, and no promotion claim is made.",
+        "The proposed residual explicitly retains a frozen persisted reference, positive finite legal support, public-only prior and distinct actor/critic state.",
+        "The experiment predeclares independent evaluation, programmed versus learned contribution, compatibility/provenance checks and measurable stop/promotion gates without retrospective tuning."
+      ],
+      "max_minutes": 20
+    }
+  ]
+}

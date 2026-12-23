@@ -1,0 +1,274 @@
+const std = @import("std");
+const mem_utils = @import("mem_utils.zig");
+
+// Share one stable sort across element types to avoid duplicating generic code.
+// Uses insertion-sorted runs and in-place SymMerge (Kim and Kutzner, 2004):
+// O(n log n) comparisons and O(n log^2 n) swaps.
+
+/// Drop-in replacement for std.mem.sort: stable, in place, same signature.
+pub fn sort(
+    comptime T: type,
+    items: []T,
+    context: anytype,
+    comptime lessThanFn: fn (@TypeOf(context), lhs: T, rhs: T) bool,
+) void {
+    if (@sizeOf(T) == 0) return;
+    if (items.len < 2) return;
+    const Ctx = @TypeOf(context);
+    const thunks = struct {
+        fn less(user_ctx: *const anyopaque, lhs: *const anyopaque, rhs: *const anyopaque) bool {
+            const lhs_elem: *const T = @ptrCast(@alignCast(lhs));
+            const rhs_elem: *const T = @ptrCast(@alignCast(rhs));
+            if (comptime @sizeOf(Ctx) == 0) {
+                return lessThanFn(zeroBitValue(Ctx), lhs_elem.*, rhs_elem.*);
+            }
+            const ctx: *const Ctx = @ptrCast(@alignCast(user_ctx));
+            return lessThanFn(ctx.*, lhs_elem.*, rhs_elem.*);
+        }
+    };
+    // Zero-bit contexts have no address to smuggle through anyopaque; the
+    // thunk reconstructs the value instead.
+    const view = ErasedView{
+        .base = @ptrCast(items.ptr),
+        .elem_size = @sizeOf(T),
+        .user_ctx = if (comptime @sizeOf(Ctx) == 0) @ptrCast(&zero_bit_sentinel) else @ptrCast(&context),
+        .less = thunks.less,
+    };
+    sortView(items.len, &view);
+}
+
+const zero_bit_sentinel: u8 = 0;
+
+fn zeroBitValue(comptime Ctx: type) Ctx {
+    if (Ctx == void) return;
+    return std.mem.zeroes(Ctx);
+}
+
+const ErasedView = struct {
+    base: [*]u8,
+    elem_size: usize,
+    user_ctx: *const anyopaque,
+    less: *const fn (user_ctx: *const anyopaque, lhs: *const anyopaque, rhs: *const anyopaque) bool,
+
+    fn lessThan(view: *const ErasedView, a: usize, b: usize) bool {
+        return view.less(
+            view.user_ctx,
+            @ptrCast(view.base + a * view.elem_size),
+            @ptrCast(view.base + b * view.elem_size),
+        );
+    }
+
+    fn swap(view: *const ErasedView, a: usize, b: usize) void {
+        const lhs = view.base + a * view.elem_size;
+        const rhs = view.base + b * view.elem_size;
+        var tmp: [64]u8 = undefined;
+        var offset: usize = 0;
+        while (offset < view.elem_size) {
+            const n = @min(tmp.len, view.elem_size - offset);
+            @memcpy(tmp[0..n], lhs[offset..][0..n]);
+            @memcpy(lhs[offset..][0..n], rhs[offset..][0..n]);
+            @memcpy(rhs[offset..][0..n], tmp[0..n]);
+            offset += n;
+        }
+    }
+};
+
+const run_length = 20;
+
+fn sortView(len: usize, view: *const ErasedView) void {
+    var lo: usize = 0;
+    while (lo < len) : (lo += run_length) {
+        insertionSortRange(view, lo, @min(lo + run_length, len));
+    }
+    var width: usize = run_length;
+    while (width < len) : (width *= 2) {
+        var start: usize = 0;
+        while (start + width < len) : (start += 2 * width) {
+            symMerge(view, start, start + width, @min(start + 2 * width, len));
+        }
+    }
+}
+
+fn insertionSortRange(view: *const ErasedView, a: usize, b: usize) void {
+    var i = a + 1;
+    while (i < b) : (i += 1) {
+        var j = i;
+        while (j > a and view.lessThan(j, j - 1)) : (j -= 1) {
+            view.swap(j, j - 1);
+        }
+    }
+}
+
+// Merges the sorted ranges [a, m) and [m, b) in place, keeping equal
+// elements in their original relative order.
+fn symMerge(view: *const ErasedView, a: usize, m: usize, b: usize) void {
+    if (m - a == 1) {
+        // Insert the single left element into the right range.
+        var lo = m;
+        var hi = b;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (view.lessThan(mid, a)) lo = mid + 1 else hi = mid;
+        }
+        var i = a;
+        while (i + 1 < lo) : (i += 1) view.swap(i, i + 1);
+        return;
+    }
+    if (b - m == 1) {
+        // Insert the single right element into the left range.
+        var lo = a;
+        var hi = m;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (view.lessThan(m, mid)) hi = mid else lo = mid + 1;
+        }
+        var i = m;
+        while (i > lo) : (i -= 1) view.swap(i, i - 1);
+        return;
+    }
+    const mid = a + (b - a) / 2;
+    const n = mid + m;
+    var start: usize = undefined;
+    var r: usize = undefined;
+    if (m > mid) {
+        start = n - b;
+        r = mid;
+    } else {
+        start = a;
+        r = m;
+    }
+    const p = n - 1;
+    while (start < r) {
+        const c = start + (r - start) / 2;
+        if (!view.lessThan(p - c, c)) start = c + 1 else r = c;
+    }
+    const end = n - start;
+    if (start < m and m < end) rotate(view, start, m, end);
+    if (a < start and start < mid) symMerge(view, a, start, mid);
+    if (mid < end and end < b) symMerge(view, mid, end, b);
+}
+
+// Rotates [a, b) so that the block starting at m becomes the front,
+// using only pairwise swaps (gcd block-exchange).
+fn rotate(view: *const ErasedView, a: usize, m: usize, b: usize) void {
+    var i = m - a;
+    var j = b - m;
+    while (i != j) {
+        if (i > j) {
+            swapRange(view, m - i, m, j);
+            i -= j;
+        } else {
+            swapRange(view, m - i, m + j - i, i);
+            j -= i;
+        }
+    }
+    swapRange(view, m - i, m, i);
+}
+
+fn swapRange(view: *const ErasedView, a: usize, b: usize, n: usize) void {
+    for (0..n) |i| view.swap(a + i, b + i);
+}
+
+const testing = std.testing;
+
+const TestElem = struct { key: u16, seq: u16 };
+
+fn testElemKeyLess(_: void, lhs: TestElem, rhs: TestElem) bool {
+    return lhs.key < rhs.key;
+}
+
+// A stable sort's output is uniquely determined by its input, so comparing
+// against std.mem.sort element-for-element is an exact oracle.
+fn expectMatchesStd(alloc: std.mem.Allocator, items: []const TestElem) !void {
+    const expected = try alloc.dupe(TestElem, items);
+    defer mem_utils.free(alloc, expected);
+    const actual = try alloc.dupe(TestElem, items);
+    defer mem_utils.free(alloc, actual);
+    std.mem.sort(TestElem, expected, {}, testElemKeyLess);
+    sort(TestElem, actual, {}, testElemKeyLess);
+    try testing.expectEqualSlices(TestElem, expected, actual);
+}
+
+test "matches std.mem.sort across sizes, seeds, and key densities" {
+    const alloc = testing.allocator;
+    const sizes = [_]usize{ 0, 1, 2, 3, 5, 19, 20, 21, 40, 41, 100, 257, 1000 };
+    const key_ranges = [_]u16{ 1, 2, 3, 16, 251, 65535 };
+    var prng = std.Random.DefaultPrng.init(0x5eed);
+    const random = prng.random();
+    for (sizes) |n| {
+        for (key_ranges) |range| {
+            const items = try alloc.alloc(TestElem, n);
+            defer alloc.free(items);
+            for (items, 0..) |*item, i| {
+                item.* = .{ .key = random.uintLessThan(u16, range), .seq = @intCast(i % 65535) };
+            }
+            try expectMatchesStd(alloc, items);
+        }
+    }
+}
+
+test "matches std.mem.sort on adversarial patterns" {
+    const alloc = testing.allocator;
+    const n: usize = 337;
+    const items = try alloc.alloc(TestElem, n);
+    defer alloc.free(items);
+
+    for (items, 0..) |*item, i| item.* = .{ .key = @intCast(i), .seq = @intCast(i) };
+    try expectMatchesStd(alloc, items);
+
+    for (items, 0..) |*item, i| item.* = .{ .key = @intCast(n - 1 - i), .seq = @intCast(i) };
+    try expectMatchesStd(alloc, items);
+
+    for (items, 0..) |*item, i| item.* = .{ .key = @intCast(i % 7), .seq = @intCast(i) };
+    try expectMatchesStd(alloc, items);
+
+    for (items, 0..) |*item, i| item.* = .{ .key = 42, .seq = @intCast(i) };
+    try expectMatchesStd(alloc, items);
+
+    for (items, 0..) |*item, i| {
+        const key: u16 = if (i < n / 2) @intCast(i) else @intCast(n - i);
+        item.* = .{ .key = key, .seq = @intCast(i) };
+    }
+    try expectMatchesStd(alloc, items);
+}
+
+test "runtime context reaches the comparator" {
+    const alloc = testing.allocator;
+    const Pivot = struct { value: i32 };
+    const distanceLess = struct {
+        fn less(ctx: Pivot, lhs: i32, rhs: i32) bool {
+            return @abs(lhs - ctx.value) < @abs(rhs - ctx.value);
+        }
+    }.less;
+    var prng = std.Random.DefaultPrng.init(0xf00);
+    const random = prng.random();
+    const expected = try alloc.alloc(i32, 500);
+    defer alloc.free(expected);
+    for (expected) |*value| value.* = random.intRangeAtMost(i32, -1000, 1000);
+    const actual = try alloc.dupe(i32, expected);
+    defer alloc.free(actual);
+    const pivot = Pivot{ .value = 37 };
+    std.mem.sort(i32, expected, pivot, distanceLess);
+    sort(i32, actual, pivot, distanceLess);
+    try testing.expectEqualSlices(i32, expected, actual);
+}
+
+test "large records preserve payloads and stable order across merge runs" {
+    const Record = struct { key: u16, seq: u16, payload: [129]u8 };
+    const record_less = struct {
+        fn less(_: void, lhs: Record, rhs: Record) bool {
+            return lhs.key < rhs.key;
+        }
+    }.less;
+    var source: [83]Record = undefined;
+    for (&source, 0..) |*record, i| {
+        record.* = .{ .key = @intCast((i * 17) % 5), .seq = @intCast(i), .payload = @splat(@as(u8, @intCast(i))) };
+    }
+    for ([_]usize{ 0, 1, 2, 19, 20, 21, 40, 41, 83 }) |len| {
+        var expected = source;
+        var actual = source;
+        std.mem.sort(Record, expected[0..len], {}, record_less);
+        sort(Record, actual[0..len], {}, record_less);
+        try testing.expectEqualSlices(Record, &expected, &actual);
+    }
+}

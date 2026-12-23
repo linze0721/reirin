@@ -1,0 +1,8 @@
+!.slim/deepwork/
+!.slim/deepwork/**
+# BEGIN local worktree exclusions
+!.slim/
+!.slim/worktrees.json
+!.slim/worktrees/
+!.slim/worktrees/**
+# END local worktree exclusions

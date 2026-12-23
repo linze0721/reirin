@@ -1,0 +1,44 @@
+const std = @import("std");
+const composer_insertion = @import("composer_insertion.zig");
+const composer_replacement = @import("composer_replacement.zig");
+
+const Allocator = std.mem.Allocator;
+
+/// Borrows the Core state changed by composer selection transitions.
+/// The containing runtime retains ownership of every pointer and allocation.
+pub const State = struct {
+    insertion: composer_insertion.State,
+
+    pub fn begin(self: State, raw_offset: usize) bool {
+        const changed = self.insertion.edit.beginSelection(raw_offset);
+        self.insertion.vertical_navigation.reset();
+        return changed;
+    }
+
+    pub fn extend(self: State, raw_offset: usize) bool {
+        const changed = self.insertion.edit.extendSelection(raw_offset);
+        if (!changed) return false;
+        self.insertion.vertical_navigation.reset();
+        return true;
+    }
+
+    pub fn selectedText(self: State) ?[]const u8 {
+        return self.insertion.edit.selectedText();
+    }
+
+    pub fn selectAll(self: State) bool {
+        self.insertion.vertical_navigation.reset();
+        return self.insertion.edit.selectAll();
+    }
+
+    pub fn delete(
+        self: State,
+        alloc: Allocator,
+        images: ?*composer_replacement.ImageBlocks,
+    ) Allocator.Error!bool {
+        return (composer_replacement.State{
+            .insertion = self.insertion,
+            .images = images,
+        }).deleteSelection(alloc);
+    }
+};

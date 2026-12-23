@@ -1,0 +1,32 @@
+[package]
+name = "reirin-platform"
+version = "0.0.1"
+edition = "2024"
+license.workspace = true
+
+[dependencies]
+raw-window-handle = "0.6"
+url = "2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "6", default-features = false, features = ["tokio", "proxy"] }
+tokio = { version = "1", features = ["rt", "net", "time"] }
+wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }
+wayland-client = "0.31"
+libloading = "0.8"
+x11rb = "0.13"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# The tray-host test serves a stub StatusNotifierWatcher on a private bus.
+zbus = { version = "6", default-features = false, features = ["tokio", "proxy", "service"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSArray", "NSBundle", "NSData", "NSError", "NSObject", "NSString", "NSThread", "NSURL", "NSGeometry"] }
+objc2-app-kit = { version = "0.3", features = ["NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSButton", "NSControl", "NSMenu", "NSMenuItem", "NSApplication", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSEvent", "NSImage", "NSPasteboard", "NSPasteboardItem", "NSSound", "NSView", "NSWindow", "NSWorkspace"] }
+objc2-user-notifications = { version = "0.3", features = ["block2", "UNUserNotificationCenter", "UNNotificationContent", "UNNotificationRequest"] }
+block2 = "0.6"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62.2", features = ["Data_Xml_Dom", "UI_Notifications", "Win32_Foundation", "Win32_System_Com", "Win32_System_Diagnostics_Debug", "Win32_System_Ole", "Win32_System_Registry", "Win32_System_SystemServices", "Win32_System_WinRT", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
+windows-core = "0.62.2"

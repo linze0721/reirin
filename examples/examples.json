@@ -1,0 +1,34 @@
+[
+  {
+    "id": "node-chat",
+    "title": "Node.js readline chat",
+    "prompt": "Build a Node.js readline chat with libreirin. Keep one agent for the conversation, stream text to stdout, and close it on exit. Use the files below as a starting point.",
+    "entry": "chat.mjs",
+    "command": "npm run chat",
+    "files": ["package.json", "chat.mjs", "handler.mjs", "server.mjs", "index.html"]
+  },
+  {
+    "id": "browser-agent",
+    "title": "Browser agent",
+    "prompt": "Build a browser agent with libreirin and WebAssembly using plain HTML without CSS. Let visitors enter an OpenAI-compatible provider base URL, model, and optional API key; the page calls that provider directly without saving the key. Start a new conversation when any of them changes. Use the files below as a starting point.",
+    "entry": "main.js",
+    "command": "npm run dev",
+    "files": ["package.json", "index.html", "main.js"]
+  },
+  {
+    "id": "nextjs-agent",
+    "title": "Next.js App Router",
+    "prompt": "Build a Next.js App Router app with a plain prompt form and a libreirin agent in a server route. Stream the reply to the form and close the agent after each request. Use the files below as a starting point.",
+    "entry": "app/api/chat/route.js",
+    "command": "npm run dev",
+    "files": ["package.json", "next.config.mjs", "app/layout.js", "app/page.js", "app/api/chat/route.js"]
+  },
+  {
+    "id": "nuxt-agent",
+    "title": "Nuxt",
+    "prompt": "Build a Nuxt app with a plain prompt form and a libreirin agent in a Nitro server route. Stream the reply to the form and close the agent after each request. Use the files below as a starting point.",
+    "entry": "server/api/chat.post.js",
+    "command": "npm run dev",
+    "files": ["package.json", "nuxt.config.ts", "app/app.vue", "server/api/chat.post.js"]
+  }
+]

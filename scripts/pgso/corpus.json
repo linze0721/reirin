@@ -1,0 +1,1045 @@
+{
+  "version": 1,
+  "intentional_exclusions": {
+    "context-limits-live.test.ts": "The suite requires a real model credential and live provider responses.",
+    "notifications.test.ts": "Sound-related tests are prohibited on the production training host.",
+    "tmux-helpers.test.ts": "The suite validates E2E harness helpers rather than reirin runtime behavior.",
+    "tui-agent.test.ts": "The suite requires a real model credential and is not deterministic.",
+    "tui-direct-write-audit.test.ts": "The suite validates a repository audit tool rather than the candidate runtime.",
+    "tui-performance.test.ts": "The suite is a separately run, opt-in percentile benchmark with an optional live-provider smoke.",
+    "tui-render-lab.test.ts": "The suite validates render-lab infrastructure and owns separate native opt-in scenarios.",
+    "tui-render-live-stress.test.ts": "The suite requires a real model credential and explicit live stress opt-in.",
+    "web-fetch-live.test.ts": "The suite requires explicit live-network opt-in.",
+    "web-search-live.test.ts": "The suite requires a real model credential and live provider responses."
+  },
+  "defaults": {
+    "cwd": "tests/e2e",
+    "env_set": {
+      "NO_COLOR": "1"
+    },
+    "env_unset": [
+      "FAKE_PROVIDER_KEY",
+      "E2E_LIVE_SETTINGS",
+      "E2E_REAL_API"
+    ],
+    "timeout_seconds": 1800,
+    "requires_tmux": false
+  },
+  "scenarios": [
+    {
+      "name": "direct-help",
+      "argv": [
+        "{binary}",
+        "help"
+      ],
+      "cwd": ".",
+      "profile_runs": 100,
+      "timeout_seconds": 60
+    },
+    {
+      "name": "direct-version",
+      "argv": [
+        "{binary}",
+        "--version"
+      ],
+      "cwd": ".",
+      "timeout_seconds": 60
+    },
+    {
+      "name": "direct-status",
+      "argv": [
+        "{binary}",
+        "status",
+        "--json"
+      ],
+      "cwd": ".",
+      "profile_runs": 100,
+      "timeout_seconds": 60
+    },
+    {
+      "name": "direct-doctor",
+      "argv": [
+        "{binary}",
+        "doctor",
+        "--json"
+      ],
+      "cwd": ".",
+      "timeout_seconds": 60
+    },
+    {
+      "name": "direct-sessions",
+      "argv": [
+        "{binary}",
+        "sessions",
+        "--json"
+      ],
+      "cwd": ".",
+      "profile_runs": 100,
+      "timeout_seconds": 60
+    },
+    {
+      "name": "e2e-cli",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./cli.test.ts"
+      ],
+      "test_file": "cli.test.ts",
+      "allow_keychain": true
+    },
+    {
+      "name": "e2e-ask-presentation",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./ask-presentation.test.ts"
+      ],
+      "test_file": "ask-presentation.test.ts",
+      "requires_tmux": true,
+      "reason": "Common one-shot text, terminal and JSON presentation, including per-turn evidence-card generation from deterministic local tools, remains representative training coverage for the default ask path."
+    },
+    {
+      "name": "e2e-config-persistence",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./config-persistence.test.ts"
+      ],
+      "test_file": "config-persistence.test.ts",
+      "requires_tmux": true
+    },
+    {
+      "name": "e2e-prompt-history",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./prompt-history.test.ts"
+      ],
+      "test_file": "prompt-history.test.ts",
+      "requires_tmux": true
+    },
+    {
+      "name": "e2e-host-managed-auth",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./host-managed-auth.test.ts"
+      ],
+      "test_file": "host-managed-auth.test.ts"
+    },
+    {
+      "name": "e2e-file-tool-paths",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./file-tool-paths.test.ts"
+      ],
+      "test_file": "file-tool-paths.test.ts"
+    },
+    {
+      "name": "e2e-file-tool-permissions",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./file-tool-permissions.test.ts"
+      ],
+      "test_file": "file-tool-permissions.test.ts"
+    },
+    {
+      "name": "e2e-gateway-stream-lifecycle",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./gateway-stream-lifecycle.test.ts"
+      ],
+      "test_file": "gateway-stream-lifecycle.test.ts",
+      "requires_tmux": true
+    },
+    {
+      "name": "e2e-session-title",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./session-title.test.ts"
+      ],
+      "test_file": "session-title.test.ts",
+      "requires_tmux": true
+    },
+    {
+      "name": "e2e-web-fetch-fake-network",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./web-fetch-fake-network.test.ts"
+      ],
+      "test_file": "web-fetch-fake-network.test.ts"
+    },
+    {
+      "name": "e2e-web-search-configured",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./web-search-configured.test.ts"
+      ],
+      "test_file": "web-search-configured.test.ts"
+    },
+    {
+      "name": "e2e-look-route-configured",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./look-route-configured.test.ts"
+      ],
+      "test_file": "look-route-configured.test.ts"
+    },
+    {
+      "name": "e2e-acp",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./acp.test.ts"
+      ],
+      "test_file": "acp.test.ts",
+      "requires_tmux": true,
+      "reason": "The default editor protocol, tool dispatch, final assistant chunks and per-turn evidence metadata remain representative training coverage; evidence-card correctness cases inherit this existing common ACP owner."
+    },
+    {
+      "name": "e2e-daemon",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./daemon.test.ts"
+      ],
+      "test_file": "daemon.test.ts",
+      "reason": "Deterministic local-socket multi-client session synchronization, shared draft consumption, streamed root turns, steering, follow-up and permission decisions exercise the common interactive execution owner. Lifecycle, reconnect, isolation and bounded-frame assertions share this owner and guard the same daemon protocol cutover."
+    },
+    {
+      "name": "e2e-mcp-http",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./mcp-http.test.ts"
+      ],
+      "test_file": "mcp-http.test.ts",
+      "requires_tmux": true
+    },
+    {
+      "name": "e2e-mcp-legacy-remote",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./mcp-legacy-remote.test.ts"
+      ],
+      "test_file": "mcp-legacy-remote.test.ts",
+      "requires_tmux": true
+    },
+    {
+      "name": "e2e-mcp-stdio",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./mcp-stdio.test.ts"
+      ],
+      "test_file": "mcp-stdio.test.ts",
+      "requires_tmux": true
+    },
+    {
+      "name": "e2e-mcp-auth",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./mcp-auth.test.ts"
+      ],
+      "test_file": "mcp-auth.test.ts",
+      "requires_tmux": true,
+      "allow_keychain": true
+    },
+    {
+      "name": "e2e-session-recovery",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./session-recovery.test.ts"
+      ],
+      "test_file": "session-recovery.test.ts",
+      "requires_tmux": true
+    },
+    {
+      "name": "e2e-terminal-host",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./terminal-host.test.ts"
+      ],
+      "test_file": "terminal-host.test.ts",
+      "requires_tmux": true
+    },
+    {
+      "name": "e2e-tui-startup",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-startup.test.ts"
+      ],
+      "test_file": "tui-startup.test.ts",
+      "requires_tmux": true
+    },
+    {
+      "name": "e2e-permission-errors",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./permission-errors.test.ts"
+      ],
+      "test_file": "permission-errors.test.ts",
+      "requires_tmux": true
+    },
+    {
+      "name": "e2e-tui-resize",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-resize.test.ts"
+      ],
+      "test_file": "tui-resize.test.ts",
+      "requires_tmux": true
+    },
+    {
+      "name": "e2e-tui-permissions",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-permissions.test.ts"
+      ],
+      "test_file": "tui-permissions.test.ts",
+      "requires_tmux": true
+    },
+    {
+      "name": "e2e-tui-interrupt-recovery",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-interrupt-recovery.test.ts"
+      ],
+      "test_file": "tui-interrupt-recovery.test.ts",
+      "requires_tmux": true
+    },
+    {
+      "name": "e2e-tui-insertion",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-insertion.test.ts"
+      ],
+      "test_file": "tui-insertion.test.ts",
+      "requires_tmux": true
+    },
+    {
+      "name": "e2e-tui-terminal-tool",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-terminal-tool.test.ts"
+      ],
+      "test_file": "tui-terminal-tool.test.ts",
+      "requires_tmux": true
+    },
+    {
+      "name": "e2e-tui-native-clear-recovery",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-native-clear-recovery.test.ts"
+      ],
+      "test_file": "tui-native-clear-recovery.test.ts",
+      "requires_tmux": true
+    },
+    {
+      "name": "e2e-tui-gateway-stream-lifecycle",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-gateway-stream-lifecycle.test.ts"
+      ],
+      "test_file": "tui-gateway-stream-lifecycle.test.ts",
+      "requires_tmux": true
+    },
+    {
+      "name": "e2e-tui-subagent-detail",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-subagent-detail.test.ts"
+      ],
+      "test_file": "tui-subagent-detail.test.ts",
+      "requires_tmux": true
+    },
+    {
+      "name": "e2e-tui-resume",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-resume.test.ts"
+      ],
+      "test_file": "tui-resume.test.ts",
+      "requires_tmux": true
+    },
+    {
+      "name": "e2e-tui-slash-menu",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-slash-menu.test.ts"
+      ],
+      "test_file": "tui-slash-menu.test.ts",
+      "requires_tmux": true
+    },
+    {
+      "name": "e2e-tui-decision-prompts",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-decision-prompts.test.ts"
+      ],
+      "test_file": "tui-decision-prompts.test.ts",
+      "requires_tmux": true
+    },
+    {
+      "name": "e2e-tui-input-navigation",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-input-navigation.test.ts"
+      ],
+      "test_file": "tui-input-navigation.test.ts",
+      "requires_tmux": true
+    }
+  ],
+  "verification_scenarios": [
+    {
+      "name": "verify-daemon-remote",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./daemon-remote.test.ts"
+      ],
+      "test_file": "daemon-remote.test.ts",
+      "reason": "Local configured-session shutdown verifies a clean process exit independently of PostgreSQL. Isolated daemons and a private PostgreSQL-backed loopback gateway exercise account enrollment, encrypted session traffic, live access changes, durable forgetting, and target-side controller revocation by a third device. Keep these shutdown, security and lifecycle paths verification-only."
+    },
+    {
+      "name": "verify-self-update",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./self-update.test.ts"
+      ],
+      "test_file": "self-update.test.ts",
+      "requires_tmux": true,
+      "reason": "Offline loopback nightly metadata, real native archives, checksum rejection with unchanged installation, executable replacement and restart, startup consent, persistent version skipping and environment suppression verify rare security and recovery paths. Keep self-update verification-only so installer mutation and exceptional startup branches do not shape hot-path training."
+    },
+    {
+      "name": "verify-subagent-resources",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./subagent-resources.test.ts"
+      ],
+      "test_file": "subagent-resources.test.ts",
+      "requires_tmux": true,
+      "reason": "Immutable versioned subagent resources, owned artifact copies, hidden child sessions, parent-scoped authorization, session-wide asynchronous FIFO capacity, cancellation, bounded results and crash recovery require deterministic durability, isolation and security verification. These rare control and recovery paths must not shape hot-path training."
+    },
+    {
+      "name": "verify-tui-background-turns",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-background-turns.test.ts"
+      ],
+      "test_file": "tui-background-turns.test.ts",
+      "requires_tmux": true,
+      "reason": "Concurrent root handoff, history isolation, turn-scoped permissions and cancellation, and exactly-once durable result delivery across crashes require deterministic correctness verification without training these rare branching and recovery paths."
+    },
+    {
+      "name": "verify-tui-crew",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-crew.test.ts"
+      ],
+      "test_file": "tui-crew.test.ts",
+      "requires_tmux": true,
+      "reason": "Opt-in full-screen /crew view driven by an offline fake provider; covers rooms, states, XP facts, persistence and terminal restoration. Rarely opened UI must not shape hot rendering or startup paths."
+    },
+    {
+      "name": "verify-code-tool-mode",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./code-tool-mode.test.ts"
+      ],
+      "test_file": "code-tool-mode.test.ts",
+      "reason": "Opt-in code execution, permission denials, bounded failure and saved-session projection require correctness coverage without training the native tool hot path."
+    },
+    {
+      "name": "verify-computer-use",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./computer-use.test.ts"
+      ],
+      "test_file": "computer-use.test.ts",
+      "requires_tmux": true,
+      "reason": "Linux-only remote correctness and security coverage uses isolated Docker PostgreSQL 18.3, the real loopback gateway, real pairing/encryption, separate Xvfb agents, and an offline fake model provider. Verifies screenshot pixels, Unicode/Caps Lock input, drag, occlusion halt, two-machine routing, relay-loss release, and unknown-controller-key rejection; an additional tmux-conditional case covers interactive pairing, machine/app approval, and controller Esc release. Keep verification-only so opt-in recovery/security branches do not train startup or rendering hot paths. Non-Linux hosts and missing local Docker/image, Xvfb, or built-binary prerequisites explicitly skip with setup commands."
+    },
+    {
+      "name": "verify-computer-use-native",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./computer-use-native.test.ts"
+      ],
+      "test_file": "computer-use-native.test.ts",
+      "reason": "Linux-only provider-native computer correctness coverage uses isolated Docker PostgreSQL 18.3, the real loopback gateway, pairing/encryption, an Xvfb agent and the real X11 fixture with offline Anthropic Messages and OpenAI Responses servers. Verifies toolset and legacy advertisement/headers, screenshot pixels, click/Unicode typing/key delivery, ordered batch failure, native transcript metadata, exact result envelopes and permission-admitted safety acknowledgments. Keep verification-only so opt-in provider, input and error branches do not train startup or rendering hot paths. Other platforms skip with an actionable prerequisite reason."
+    },
+    {
+      "name": "verify-auto-mode-reliability",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./auto-mode-reliability.test.ts"
+      ],
+      "test_file": "auto-mode-reliability.test.ts",
+      "requires_tmux": true
+    },
+    {
+      "name": "verify-review-model-override",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./review-model-override.test.ts"
+      ],
+      "test_file": "review-model-override.test.ts",
+      "requires_tmux": true
+    },
+    {
+      "name": "verify-configured-providers",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./configured-providers.test.ts"
+      ],
+      "test_file": "configured-providers.test.ts"
+    },
+    {
+      "name": "verify-tui-provider-add",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-provider-add.test.ts"
+      ],
+      "test_file": "tui-provider-add.test.ts",
+      "requires_tmux": true,
+      "reason": "Rare provider setup must preserve selection and unrelated settings, reject invalid input, and cancel without saving; correctness coverage only, not hot-path training."
+    },
+    {
+      "name": "verify-rr-gateway-web",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./rr-gateway-web.test.ts"
+      ],
+      "test_file": "rr-gateway-web.test.ts",
+      "reason": "Offline fake-gateway search, reader, and opt-in FOFA asset query/paging paths verify authenticated routing, untrusted model-visible output, and failure handling without making credentialed or quota-consuming upstream features hot."
+    },
+    {
+      "name": "verify-rr-gateway-tools",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./rr-gateway-tools.test.ts"
+      ],
+      "test_file": "rr-gateway-tools.test.ts",
+      "requires_tmux": true,
+      "reason": "Gateway tools and /login account flows remain rare correctness/security paths. Offline fixtures verify authenticated routing, native/code-mode read authority, heartbeat-framed success and reserved committed errors without replay, preserved preflight failures, and register/private-token/logout/expiry handling without making credentialed upstream paths hot. Session code review is owned separately by review.test.ts."
+    },
+    {
+      "name": "verify-architecture-tool",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./architecture-tool.test.ts"
+      ],
+      "test_file": "architecture-tool.test.ts",
+      "reason": "Offline gateway-scripted on-demand architecture composition and impact verify per-item evidence, compact native/code-mode reports, dependency-hash cache reuse and invalidation, and changed-path forwarding. Keep these optional gateway correctness and cache-security branches verification-only rather than training credentialed retrieval paths."
+    },
+    {
+      "name": "verify-review",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./review.test.ts"
+      ],
+      "test_file": "review.test.ts",
+      "requires_tmux": true,
+      "reason": "Offline gateway-scripted Review covers changes and answers, subject and focus selection, permissioned evidence, ask-back, grounding, and durable next-turn findings. Keep this optional gateway and permission correctness path verification-only."
+    },
+    {
+      "name": "verify-mcp-server",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./mcp-server.test.ts"
+      ],
+      "test_file": "mcp-server.test.ts",
+      "reason": "Offline `reirin-mcp` binary coverage drives the official MCP SDK stdio client against the fake gateway: argument handling, initialize, tool schemas, gateway-backed calls, fixture-store session search, permission-filtered workspace retrieval, headless Review of changes and answers, a single-shot headless Plan with installed-skill evidence, refused approval-requiring actions and missing-login errors. Keep this optional external-agent integration and its permission boundary verification-only rather than training startup or chat hot paths."
+    },
+    {
+      "name": "verify-mcp-standalone-auth",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./mcp-standalone-auth.test.ts"
+      ],
+      "test_file": "mcp-standalone-auth.test.ts",
+      "requires_tmux": true,
+      "reason": "Offline standalone reirin-mcp authentication drives the real binary in an isolated HOME through PTY login and registration, hidden secrets and terminal restoration, persisted bearer MCP calls without the main binary, verified status, logout and environment-token precedence. Keep these optional account, credential and recovery paths verification-only rather than training startup or tool dispatch."
+    },
+    {
+      "name": "verify-session-search",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./session-search.test.ts"
+      ],
+      "test_file": "session-search.test.ts",
+      "requires_tmux": true,
+      "reason": "Opt-in cross-agent history retrieval verifies gateway login and setting gates, bounded local fixture-store reads, current-session exclusion, configured denies, isolated model-visible results and settings persistence. Keep this privacy and correctness surface verification-only so rare credentialed history scans do not train startup or hot tool dispatch."
+    },
+    {
+      "name": "verify-retro",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./retro.test.ts"
+      ],
+      "test_file": "retro.test.ts",
+      "requires_tmux": true,
+      "reason": "Offline /retro evidence retrieval, per-change Apply and Skip decisions, durable review statuses, and stale-file refusal verify an optional privacy-sensitive project-mutation workflow. Keep these rare review, persistence and conflict branches verification-only rather than training startup, chat or rendering hot paths."
+    },
+    {
+      "name": "verify-plan",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./plan.test.ts"
+      ],
+      "test_file": "plan.test.ts",
+      "requires_tmux": true,
+      "reason": "Offline gateway-scripted Plan verifies gateway admission, model-distilled explicit and inferred goals, host read and frozen-prefix ask tools on the native step loop, answer-subtree reruns grounded by persisted cited evidence, empty-root session retention with zero or unavailable usage, safe heartbeat-framed committed and HTTP failures without replay, and durable exactly-once confirmed-plan handoff across resume. Keep this optional planning, privacy and correctness surface verification-only rather than training startup, chat or rendering hot paths."
+    },
+    {
+      "name": "verify-comic",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./comic.test.ts"
+      ],
+      "test_file": "comic.test.ts",
+      "requires_tmux": true,
+      "reason": "Offline /comic verifies exact frozen-provider-prefix distillation, inferred current-session and explicit cross-session goals, permissioned local history evidence, response language, multi-page storyboard-to-image requests, sequential PNG/JSON persistence, heartbeat-framed committed and HTTP storyboard/image failures without replay, partial-failure retention and cancellation without confirmation. Keep this optional gateway-backed privacy and correctness workflow verification-only rather than training startup or rendering hot paths."
+    },
+    {
+      "name": "verify-tui-compaction-activity",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-compaction-activity.test.ts"
+      ],
+      "test_file": "tui-compaction-activity.test.ts",
+      "requires_tmux": true
+    },
+    {
+      "name": "verify-compaction-policy",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./compaction-policy.test.ts"
+      ],
+      "test_file": "compaction-policy.test.ts"
+    },
+    {
+      "name": "verify-tui-prompt-completion",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-prompt-completion.test.ts"
+      ],
+      "test_file": "tui-prompt-completion.test.ts",
+      "requires_tmux": true,
+      "reason": "Ctrl+R prediction is a rare on-demand side call; correctness of acceptance, Enter isolation, and stale-result rejection must hold without making it hot."
+    },
+    {
+      "name": "verify-tui-prompt-correction",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-prompt-correction.test.ts"
+      ],
+      "test_file": "tui-prompt-correction.test.ts",
+      "requires_tmux": true,
+      "reason": "Prompt correction is an opt-in, off-by-default side call before submission; marker, masking, skip rules, cancellation and original-text fallback need correctness coverage without making the default submit path hot."
+    },
+    {
+      "name": "verify-intent-check",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./intent-check.test.ts"
+      ],
+      "test_file": "intent-check.test.ts",
+      "reason": "Opt-in gateway reasoning review (cot_review) verifies reasoning_end interception, step discard and redo replacement with redone propagation. Keep this rare opt-in correctness path verification-only rather than training startup, submission or chat hot paths."
+    },
+    {
+      "name": "verify-tui-composer-edit-contracts",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-composer-edit-contracts.test.ts"
+      ],
+      "test_file": "tui-composer-edit-contracts.test.ts",
+      "requires_tmux": true
+    },
+    {
+      "name": "verify-omp-sessions",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./omp-sessions.test.ts"
+      ],
+      "test_file": "omp-sessions.test.ts",
+      "reason": "Interop with omp session files is a rare cross-tool handoff whose correctness must hold (listing, import, write-back, incremental resync, divergence) without making it hot."
+    },
+    {
+      "name": "verify-tui-cost",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-cost.test.ts"
+      ],
+      "test_file": "tui-cost.test.ts"
+    },
+    {
+      "name": "verify-tui-command-permissions",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-command-permissions.test.ts"
+      ],
+      "test_file": "tui-command-permissions.test.ts",
+      "requires_tmux": true,
+      "reason": "Effect-aware shell permission prompts, auto-classifier failure/recovery branches, terminal ownership isolation, and hostile-PATH hardening require deterministic correctness verification without skewing hot-path training."
+    },
+    {
+      "name": "verify-tui-file-picker",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-file-picker.test.ts"
+      ],
+      "test_file": "tui-file-picker.test.ts",
+      "requires_tmux": true
+    },
+    {
+      "name": "verify-tui-input-line-delete",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-input-line-delete.test.ts"
+      ],
+      "test_file": "tui-input-line-delete.test.ts",
+      "requires_tmux": true
+    },
+    {
+      "name": "verify-tui-render-replay",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-render-replay.test.ts"
+      ],
+      "test_file": "tui-render-replay.test.ts",
+      "requires_tmux": true
+    },
+    {
+      "name": "verify-tui-render-stress",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-render-stress.test.ts"
+      ],
+      "test_file": "tui-render-stress.test.ts",
+      "requires_tmux": true,
+      "reason": "Heavy synthetic rendering stress cases verify bounded frame behavior without skewing hot-path training."
+    },
+    {
+      "name": "verify-tui-full-transcript-brutal",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-full-transcript-brutal.test.ts"
+      ],
+      "test_file": "tui-full-transcript-brutal.test.ts",
+      "requires_tmux": true,
+      "reason": "Extreme full-transcript stress cases verify correctness under pathological transcripts without skewing hot-path training."
+    },
+    {
+      "name": "verify-tui-resume-brutal",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-resume-brutal.test.ts"
+      ],
+      "test_file": "tui-resume-brutal.test.ts",
+      "requires_tmux": true,
+      "reason": "Extreme resume stress cases verify pagination and memory bounds under huge histories without skewing hot-path training."
+    },
+    {
+      "name": "verify-tui-session-tree",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-session-tree.test.ts"
+      ],
+      "test_file": "tui-session-tree.test.ts",
+      "requires_tmux": true,
+      "reason": "Rare session branching and destructive workspace recovery must preserve ancestry, drafts and backups and refuse stale previews; correctness coverage only, not hot-path training."
+    },
+    {
+      "name": "verify-tui-slash-commands",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-slash-commands.test.ts"
+      ],
+      "test_file": "tui-slash-commands.test.ts",
+      "requires_tmux": true,
+      "reason": "Rare settings and planner flows require correctness coverage: retired-key loading, dependent settings hidden until their parent enables them, standalone cot_review settings persistence, independent per-step planner refreshes, nonblocking root reply streaming while the planner runs, and the off-by-default diffusion text reply settling to its exact streamed text. They must not shape the default hot path."
+    },
+    {
+      "name": "verify-tui-slash-extra",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-slash-extra.test.ts"
+      ],
+      "test_file": "tui-slash-extra.test.ts",
+      "requires_tmux": true
+    },
+    {
+      "name": "verify-web-fetch-permission-progress",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./web-fetch-permission-progress.test.ts"
+      ],
+      "test_file": "web-fetch-permission-progress.test.ts"
+    },
+    {
+      "name": "verify-web-search-permission-progress",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./web-search-permission-progress.test.ts"
+      ],
+      "test_file": "web-search-permission-progress.test.ts"
+    },
+    {
+      "name": "verify-yolo-permission-mode",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./yolo-permission-mode.test.ts"
+      ],
+      "test_file": "yolo-permission-mode.test.ts",
+      "requires_tmux": true
+    },
+    {
+      "name": "verify-i18n",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./i18n.test.ts"
+      ],
+      "test_file": "i18n.test.ts",
+      "requires_tmux": true,
+      "reason": "Non-English locale selection, translated settings chrome, CJK cell alignment and language launch precedence need correctness coverage, but the default English locale owns the hot rendering and prompt paths, so localized runs must not shape layout."
+    },
+    {
+      "name": "verify-keigetsu",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./keigetsu.test.ts"
+      ],
+      "test_file": "keigetsu.test.ts",
+      "reason": "Deterministic fake-provider coverage verifies optional Keigetsu orchestration transitions: ACP finish handover, configured next-agent routing, and no-finish abandonment. These rare stateful control paths must pass candidate qualification without shaping reirin's hot-path training."
+    }
+  ]
+}

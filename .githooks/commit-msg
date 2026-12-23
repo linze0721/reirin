@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Checks the subject with the same rules as the CI format workflow.
+set -euo pipefail
+
+subject="$(grep -v '^#' "$1" | sed -n '/[^[:space:]]/{p;q;}')"
+case "$subject" in
+  # Rewritten by git rebase --autosquash before the range reaches CI.
+  "fixup! "* | "squash! "* | "amend! "*) exit 0 ;;
+esac
+exec bun "$(git rev-parse --show-toplevel)/scripts/ci/format.ts" title "$subject"

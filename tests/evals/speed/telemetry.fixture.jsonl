@@ -1,0 +1,11 @@
+{"type":"log","scope":"provider","attrs":{"gen_ai.usage.input_tokens":999999}}
+{"type":"span","name":"chat fixture-model","status":"error","ms":19,"attrs":{"reirin.retry.attempt":1}}
+{"type":"span","name":"chat fixture-model","status":"ok","ms":200,"attrs":{"reirin.retry.attempt":2,"reirin.ttft_ms":40,"reirin.stream_ms":160,"gen_ai.usage.input_tokens":123,"gen_ai.usage.output_tokens":22,"gen_ai.usage.cache_read_input_tokens":75,"gen_ai.usage.reasoning_tokens":12,"reirin.cost_usd":0.0015}}
+{"type":"span","name":"execute_tool read","status":"ok","ms":12,"attrs":{"gen_ai.tool.name":"read","reirin.code":true}}
+{"type":"span","name":"execute_tool terminal","status":"ok","ms":6,"attrs":{"gen_ai.tool.name":"terminal"}}
+{"type":"span","name":"execute_tool read","status":"ok","ms":5,"attrs":{"gen_ai.tool.name":"read","reirin.code":false}}
+{"type":"span","name":"reirin.tool_prepare","status":"ok","ms":8,"attrs":{}}
+{"type":"span","name":"reirin.code_action","status":"ok","ms":27,"attrs":{"reirin.outcome":"executed","reirin.encoding":"native","reirin.calls":2}}
+{"type":"span","name":"reirin.step","status":"ok","ms":251,"attrs":{}}
+{"type":"span","name":"chat fixture-model","status":"ok","ms":150,"attrs":{"reirin.ttft_ms":31,"reirin.stream_ms":112,"gen_ai.usage.input_tokens":225,"gen_ai.usage.output_tokens":31,"gen_ai.usage.cache_read_input_tokens":90,"reirin.cost_usd":0.0025}}
+{"type":"span","name":"reirin.step","status":"ok","ms":154,"attrs":{}}

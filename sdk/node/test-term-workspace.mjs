@@ -1,0 +1,260 @@
+#!/usr/bin/env node
+import { readFile } from "node:fs/promises";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import xtermHeadless from "@xterm/headless";
+import { createReirinTerminal, supportsJspi, xtermAdapter } from "../node.js";
+import { deltaChunk, providerOptions, sseFrames } from "../tests/fixtures/chat-completions.mjs";
+
+const { Terminal } = xtermHeadless;
+const scriptDir = fileURLToPath(new URL(".", import.meta.url));
+const wasmPath = resolve(process.argv[2] || resolve(scriptDir, "../../zig-out/bin/reirin-term.wasm"));
+if (!supportsJspi()) process.exit(2);
+
+const terminal = new Terminal({ cols: 100, rows: 34, allowProposedApi: true, scrollback: 3000 });
+const model = "workspace-model";
+const config = new Map([["model", model], ["mode", "code"]]);
+const encoder = new TextEncoder();
+const requestDecoder = new TextDecoder();
+const stderrDecoder = new TextDecoder();
+const execCalls = [];
+let abortStarted = false;
+let abortObserved = false;
+let checkedToolProjection = false;
+let checkedBrowserCapabilityContext = false;
+const truncatedOutput = `start\n${"🙂".repeat(17_000)}\nend\n`;
+const truncatedBytes = encoder.encode(truncatedOutput).length;
+
+const workspace = {
+  info: {
+    version: 1,
+    root: "/workspace",
+    cwd: "/workspace",
+    home: "/home/visitor",
+    gitAvailable: false,
+    ephemeral: true,
+  },
+  permission: "allow-sandboxed",
+  exec({ command, cwd, signal, timeoutMs, outputLimitBytes }) {
+    execCalls.push(command);
+    if (cwd !== "/workspace" || timeoutMs !== 30_000 || outputLimitBytes !== 65_536) {
+      throw new Error(`unexpected workspace exec contract: cwd=${cwd} timeout=${timeoutMs} outputLimit=${outputLimitBytes}`);
+    }
+    if (command === "printf adapter-success") {
+      return { stdout: "adapter-success\n", stderr: "", exitCode: 0 };
+    }
+    if (command === "generate-truncated-output") {
+      return { stdout: truncatedOutput, stderr: "warning\n", exitCode: 0 };
+    }
+    if (command === "timeout-command") {
+      throw new DOMException("deadline", "TimeoutError");
+    }
+    if (command === "hold-command") {
+      abortStarted = true;
+      return new Promise((resolve) => {
+        signal.addEventListener("abort", () => {
+          abortObserved = true;
+          resolve({ stdout: "", stderr: "", exitCode: 124 });
+        }, { once: true });
+      });
+    }
+    throw new Error(`unexpected workspace command: ${command}`);
+  },
+};
+
+function sse(chunks) {
+  return new Response(sseFrames(chunks), { headers: { "content-type": "text/event-stream" } });
+}
+
+function textResponse(value) {
+  return sse([
+    deltaChunk(model, { role: "assistant", content: value }),
+    deltaChunk(model, {}, "stop"),
+  ]);
+}
+
+function toolCall(id, command) {
+  return shellToolCalls([{ id, input: { action: "run", command } }]);
+}
+
+// Streams each call's arguments in 4 KiB fragments, as providers do for
+// large tool inputs.
+function shellToolCalls(calls) {
+  const chunks = calls.flatMap(({ id, input }, index) => {
+    const serialized = JSON.stringify(input);
+    const fragments = [];
+    for (let offset = 0; offset < serialized.length; offset += 4096) fragments.push(serialized.slice(offset, offset + 4096));
+    return fragments.map((fragment, part) => deltaChunk(model, {
+      tool_calls: [{
+        index,
+        ...(part === 0 ? { id, type: "function", function: { name: "shell", arguments: fragment } } : { function: { arguments: fragment } }),
+      }],
+    }));
+  });
+  return sse([...chunks, deltaChunk(model, {}, "tool_calls")]);
+}
+
+function toolResult(body, id) {
+  const messages = body.messages || [];
+  let lastUser = -1;
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    if (messages[index].role === "user") {
+      lastUser = index;
+      break;
+    }
+  }
+  return messages.slice(lastUser + 1).find((message) => message.role === "tool" && message.tool_call_id === id);
+}
+
+function latestUserText(body) {
+  const messages = body.messages || [];
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    if (messages[index].role === "user") return JSON.stringify(messages[index].content);
+  }
+  return "";
+}
+
+function requireResult(body, id, expected) {
+  const result = toolResult(body, id);
+  if (!result) throw new Error(`missing tool result ${id}`);
+  const serialized = JSON.stringify(result);
+  for (const value of expected) {
+    if (!serialized.includes(value)) throw new Error(`tool result ${id} omitted ${value}`);
+  }
+  return serialized;
+}
+
+const fetch = async (_url, init = {}) => {
+  const body = JSON.parse(requestDecoder.decode(init.body));
+  if (!checkedBrowserCapabilityContext) {
+    const serializedPrompt = JSON.stringify(body.messages || []);
+    for (const guidance of [
+      "embedded browser version of reirin",
+      "Public web fetch, web search, and general outbound network access are unavailable",
+      "Do not attempt curl, wget",
+      "locally installed reirin provides the full tool suite",
+    ]) {
+      if (!serializedPrompt.includes(guidance)) {
+        throw new Error(`browser capability context omitted ${guidance}: ${serializedPrompt}`);
+      }
+    }
+    checkedBrowserCapabilityContext = true;
+  }
+  if (!checkedToolProjection) {
+    const toolNames = (body.tools || []).map((tool) => tool.function?.name);
+    if (JSON.stringify(toolNames) !== JSON.stringify(["shell", "set_done_condition", "record_decision"])) {
+      throw new Error(`workspace advertised unexpected tools: ${JSON.stringify(body.tools)}`);
+    }
+    const schema = body.tools[0]?.function?.parameters;
+    if (JSON.stringify(schema?.required) !== JSON.stringify(["action", "command"]) ||
+        schema?.properties?.action?.enum?.[0] !== "run" ||
+        schema?.properties?.command?.maxLength !== 65_536 ||
+        Object.keys(schema?.properties || {}).join(",") !== "action,command" ||
+        schema?.additionalProperties !== false) {
+      throw new Error(`workspace advertised unexpected shell schema: ${JSON.stringify(schema)}`);
+    }
+    checkedToolProjection = true;
+  }
+  if (toolResult(body, "workspace-success")) {
+    requireResult(body, "workspace-success", ["adapter-success", "exit_code=0"]);
+    return textResponse("success record checked");
+  }
+  if (toolResult(body, "workspace-truncated")) {
+    const serialized = requireResult(body, "workspace-truncated", ["start", "exit_code=0"]);
+    if (serialized.includes("\\nend\\n")) throw new Error("workspace output was not truncated");
+    if (serialized.includes("�")) throw new Error("truncated workspace output split a UTF-8 sequence");
+    if (truncatedBytes <= 65_536) throw new Error("truncation fixture did not exceed the ABI output cap");
+    return textResponse("truncation record checked");
+  }
+  if (toolResult(body, "workspace-timeout")) {
+    requireResult(body, "workspace-timeout", ["timeout_ms=30000"]);
+    return textResponse("timeout mapping checked");
+  }
+  if (toolResult(body, "workspace-abort")) {
+    requireResult(body, "workspace-abort", ["cancelled"]);
+    return textResponse("abort mapping checked");
+  }
+  if (toolResult(body, "workspace-oversized")) {
+    requireResult(body, "workspace-oversized", ["exceeds 65536 bytes"]);
+    requireResult(body, "workspace-profile", ["accepts only action and command"]);
+    requireResult(body, "workspace-durable", ["action must be run"]);
+    requireResult(body, "workspace-unknown", ["accepts only action and command"]);
+    return textResponse("invalid boundaries checked");
+  }
+  const prompt = latestUserText(body);
+  if (prompt.includes("workspace success")) return toolCall("workspace-success", "printf adapter-success");
+  if (prompt.includes("workspace truncation")) return toolCall("workspace-truncated", "generate-truncated-output");
+  if (prompt.includes("workspace timeout")) return toolCall("workspace-timeout", "timeout-command");
+  if (prompt.includes("workspace abort")) return toolCall("workspace-abort", "hold-command");
+  if (prompt.includes("workspace invalid boundaries")) {
+    return shellToolCalls([
+      { id: "workspace-oversized", input: { action: "run", command: "x".repeat(65_537) } },
+      { id: "workspace-profile", input: { action: "run", command: "must-not-run", profile: "clean" } },
+      { id: "workspace-durable", input: { action: "wait", session_id: "must-not-run" } },
+      { id: "workspace-unknown", input: { action: "run", command: "must-not-run", unexpected: true } },
+    ]);
+  }
+  if (prompt.includes("unsupported web request")) {
+    return textResponse("This embedded browser cannot access the public web. Install reirin locally for the full tool suite.");
+  }
+  if (prompt.includes("workspace recovery")) return textResponse("session stayed alive");
+  throw new Error(`unexpected provider request: ${JSON.stringify(body)}`);
+};
+
+let stderr = "";
+const runtime = await createReirinTerminal({
+  backend: "wasm",
+  wasm: await readFile(wasmPath),
+  terminal: xtermAdapter(terminal),
+  ...providerOptions("http://127.0.0.1:9/v1", model),
+  fetch,
+  configStore: { get(id) { return config.get(id) ?? null; }, set(id, value) { config.set(id, value); } },
+  stderr(chunk) { stderr += stderrDecoder.decode(chunk, { stream: true }); },
+  workspace,
+});
+const flush = () => new Promise((resolve) => terminal.write("", resolve));
+const grid = () => {
+  const lines = [];
+  for (let row = 0; row < terminal.buffer.active.length; row += 1) {
+    lines.push(terminal.buffer.active.getLine(row)?.translateToString(true) ?? "");
+  }
+  return lines.join("\n");
+};
+async function waitFor(predicate, label) {
+  const deadline = performance.now() + 5000;
+  while (!predicate()) {
+    await flush();
+    if (performance.now() >= deadline) throw new Error(`timed out waiting for ${label}:\n${stderr}\n${grid()}`);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+async function prompt(value, expected) {
+  runtime.write(`${value}\r`);
+  await waitFor(() => grid().includes(expected), expected);
+}
+
+await waitFor(() => grid().includes("reirin"), "startup");
+await prompt("workspace success", "success record checked");
+await prompt("workspace truncation", "truncation record checked");
+await prompt("workspace timeout", "timeout mapping checked");
+runtime.write("workspace abort\r");
+await waitFor(() => abortStarted, "workspace exec start");
+runtime.write("\x03");
+await waitFor(() => abortObserved, "workspace exec abort signal");
+await waitFor(() => grid().includes("abort mapping checked"), "workspace abort mapping");
+await prompt("workspace invalid boundaries", "invalid boundaries checked");
+await prompt("unsupported web request", "cannot access the public web");
+await prompt("workspace recovery", "session stayed alive");
+
+runtime.write("/exit\r");
+const exitCode = await Promise.race([
+  runtime.exited,
+  new Promise((_, reject) => setTimeout(() => reject(new Error("workspace runtime exit timeout")), 5000)),
+]);
+if (exitCode !== 0) throw new Error(`reirin-term exited with ${exitCode}`);
+if (!checkedToolProjection) throw new Error("workspace tool projection was not checked");
+if (!checkedBrowserCapabilityContext) throw new Error("browser capability context was not checked");
+if (execCalls.join(",") !== "printf adapter-success,generate-truncated-output,timeout-command,hold-command") {
+  throw new Error(`unexpected workspace exec calls: ${execCalls.join(",")}`);
+}
+console.log("headless workspace passed: capability refusal, success, truncation, timeout, Ctrl-C abort, and strict invalid boundaries mapped through the host adapter");

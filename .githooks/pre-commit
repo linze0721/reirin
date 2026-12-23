@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Local mirror of the cheap CI lint gates (.gitea/workflows/check.yml).
+# Enable once per checkout: git config core.hooksPath .githooks
+set -euo pipefail
+
+cd "$(git rev-parse --show-toplevel)"
+status=0
+
+# Formatting is checked on the staged blob, so a partially staged file is
+# judged by exactly what will be committed.
+while IFS= read -r -d '' path; do
+  if ! git show ":$path" | zig fmt --stdin --check >/dev/null 2>&1; then
+    printf 'zig fmt: %s is not formatted (run: zig fmt %s)\n' "$path" "$path" >&2
+    status=1
+  fi
+done < <(git diff --cached --name-only --diff-filter=ACMR -z -- '*.zig')
+
+# Check changed test bodies and complete discovery against the same index.
+bun scripts/ci/test-policy.ts --staged || status=1
+
+scripts/check-public-surface.sh || status=1
+
+# Typechecks read the working tree; they run only when a harness changed.
+for project in tests/e2e tests/evals; do
+  if git diff --cached --quiet --diff-filter=ACMRD -- "$project/*.ts" "$project/tsconfig.json" "$project/package.json"; then
+    continue
+  fi
+  if [ ! -d "$project/node_modules" ]; then
+    printf 'tsc: %s has no node_modules (run: cd %s && bun install --frozen-lockfile)\n' "$project" "$project" >&2
+    status=1
+    continue
+  fi
+  (cd "$project" && bun run tsc --noEmit --project tsconfig.json) || status=1
+done
+
+if [ "$status" -ne 0 ]; then
+  printf '\npre-commit: lint failed; fix the issues above (bypass once with git commit --no-verify)\n' >&2
+fi
+exit "$status"

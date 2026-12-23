@@ -1,0 +1,4 @@
+{"jsonrpc":"2.0","id":110,"method":"_reirin/command/execute","params":{"session_id":"session-protocol-demo","line":"/usage"}}
+{"jsonrpc":"2.0","id":110,"result":{"kind":"open","open":"usage"}}
+{"jsonrpc":"2.0","id":111,"method":"_reirin/command/execute","params":{"session_id":"session-protocol-demo","line":"/cost"}}
+{"jsonrpc":"2.0","id":111,"result":{"kind":"open","open":"usage"}}

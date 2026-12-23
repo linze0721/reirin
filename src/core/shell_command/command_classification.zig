@@ -1,0 +1,305 @@
+const std = @import("std");
+const lex = @import("command_lex.zig");
+
+pub const Token = struct {
+    text: []const u8,
+    start: usize,
+    end: usize,
+};
+
+fn command_hides_base_token(token: []const u8) bool {
+    return is_shell_command(token) or
+        is_delegating_command(token) or
+        is_privilege_prefix(token);
+}
+
+fn is_shell_command(token: []const u8) bool {
+    return std.mem.eql(u8, token, "sh") or
+        std.mem.eql(u8, token, "bash") or
+        std.mem.eql(u8, token, "zsh") or
+        std.mem.eql(u8, token, "dash") or
+        std.mem.eql(u8, token, "ksh") or
+        std.mem.eql(u8, token, "csh") or
+        std.mem.eql(u8, token, "tcsh") or
+        std.mem.eql(u8, token, "fish") or
+        std.mem.eql(u8, token, "cmd") or
+        std.mem.eql(u8, token, "powershell") or
+        std.mem.eql(u8, token, "pwsh");
+}
+
+fn is_delegating_command(token: []const u8) bool {
+    return std.mem.eql(u8, token, "env") or
+        std.mem.eql(u8, token, "xargs") or
+        std.mem.eql(u8, token, "nice") or
+        std.mem.eql(u8, token, "stdbuf") or
+        std.mem.eql(u8, token, "unbuffer") or
+        std.mem.eql(u8, token, "nohup") or
+        std.mem.eql(u8, token, "timeout") or
+        std.mem.eql(u8, token, "time");
+}
+
+fn is_privilege_prefix(token: []const u8) bool {
+    return std.mem.eql(u8, token, "sudo") or
+        std.mem.eql(u8, token, "doas") or
+        std.mem.eql(u8, token, "su");
+}
+
+fn is_safe_env_command(token: []const u8) bool {
+    return std.mem.eql(u8, token, "env");
+}
+
+fn is_safe_priority_prefix(token: []const u8) bool {
+    return std.mem.eql(u8, token, "nice");
+}
+
+fn is_safe_stdio_prefix(token: []const u8) bool {
+    return std.mem.eql(u8, token, "stdbuf");
+}
+
+fn is_safe_passthrough_prefix(token: []const u8) bool {
+    return std.mem.eql(u8, token, "unbuffer") or
+        std.mem.eql(u8, token, "nohup") or
+        std.mem.eql(u8, token, "time");
+}
+
+fn is_safe_timeout_prefix(token: []const u8) bool {
+    return std.mem.eql(u8, token, "timeout");
+}
+
+/// Returns the first non-env command token when it is safe to identify.
+pub fn base_command_token(command: []const u8) ?[]const u8 {
+    if (std.mem.findScalar(u8, command, '\n') != null) return null;
+
+    var cursor: usize = 0;
+    while (next_token(command, cursor)) |token| {
+        if (is_env_assignment(token.text)) {
+            if (!is_safe_env_assignment(token.text)) return null;
+            cursor = token.end;
+            continue;
+        }
+
+        if (command_hides_base_token(token.text)) return null;
+        if (!is_accepted_command_identifier(token.text)) return null;
+        return token.text;
+    }
+    return null;
+}
+
+/// Returns the command tail after peeling only safe analysis prefixes.
+pub fn analysis_command_tail(command: []const u8) []const u8 {
+    const original = command;
+    var cursor: usize = 0;
+    var peeled = false;
+
+    while (next_token(command, cursor)) |token| {
+        if (is_env_assignment(token.text)) {
+            if (!is_safe_env_assignment(token.text)) return original;
+            cursor = token.end;
+            peeled = true;
+            continue;
+        }
+
+        if (is_safe_env_command(token.text)) {
+            const env_arg = next_token(command, token.end) orelse return original;
+            if (!is_env_assignment(env_arg.text) or !is_safe_env_assignment(env_arg.text)) return original;
+            cursor = env_arg.end;
+            peeled = true;
+            continue;
+        }
+
+        if (is_safe_priority_prefix(token.text)) {
+            cursor = skip_nice_args(command, token.end);
+            peeled = true;
+            continue;
+        }
+        if (is_safe_stdio_prefix(token.text)) {
+            cursor = skip_stdbuf_args(command, token.end);
+            peeled = true;
+            continue;
+        }
+        if (is_safe_passthrough_prefix(token.text)) {
+            cursor = token.end;
+            peeled = true;
+            continue;
+        }
+        if (is_safe_timeout_prefix(token.text)) {
+            const duration = next_token(command, token.end) orelse return original;
+            if (!is_timeout_duration(duration.text)) return original;
+            cursor = duration.end;
+            peeled = true;
+            continue;
+        }
+
+        return command[token.start..];
+    }
+
+    return if (peeled) command[cursor..] else original;
+}
+
+pub fn skip_whitespace(input: []const u8, start: usize) usize {
+    var cursor = start;
+    while (cursor < input.len and is_whitespace(input[cursor])) : (cursor += 1) {}
+    return cursor;
+}
+
+pub fn next_token(input: []const u8, start: usize) ?Token {
+    const token_start = skip_whitespace(input, start);
+    if (token_start >= input.len) return null;
+    var token_end = token_start;
+    while (token_end < input.len and !is_whitespace(input[token_end])) : (token_end += 1) {}
+    return .{ .text = input[token_start..token_end], .start = token_start, .end = token_end };
+}
+
+fn is_whitespace(ch: u8) bool {
+    return ch == ' ' or ch == '\t' or ch == '\r' or ch == '\n';
+}
+
+pub fn is_env_assignment(token: []const u8) bool {
+    const eq = std.mem.findScalar(u8, token, '=') orelse return false;
+    if (eq == 0) return false;
+    return is_env_name(token[0..eq]);
+}
+
+fn is_env_name(name: []const u8) bool {
+    if (!is_ascii_upper(name[0]) and name[0] != '_') return false;
+    for (name[1..]) |ch| {
+        if (!is_ascii_upper(ch) and !is_ascii_digit(ch) and ch != '_') return false;
+    }
+    return true;
+}
+
+fn is_safe_env_assignment(token: []const u8) bool {
+    return lex.is_safe_env_assignment(token);
+}
+
+fn is_accepted_command_identifier(token: []const u8) bool {
+    if (std.mem.eql(u8, token, "[")) return true;
+
+    var saw_letter = false;
+    var prev_hyphen = false;
+    for (token, 0..) |ch, i| {
+        if (is_ascii_lower(ch)) {
+            saw_letter = true;
+            prev_hyphen = false;
+            continue;
+        }
+        if (is_ascii_digit(ch)) {
+            prev_hyphen = false;
+            continue;
+        }
+        if (ch == '-') {
+            if (i == 0 or i + 1 == token.len or prev_hyphen) return false;
+            prev_hyphen = true;
+            continue;
+        }
+        return false;
+    }
+    return saw_letter;
+}
+
+fn skip_nice_args(command: []const u8, start: usize) usize {
+    const first = next_token(command, start) orelse return start;
+    if (std.mem.eql(u8, first.text, "-n")) {
+        const value = next_token(command, first.end) orelse return start;
+        return value.end;
+    }
+    if (first.text.len > 1 and first.text[0] == '-' and is_ascii_digit(first.text[1])) return first.end;
+    return start;
+}
+
+fn skip_stdbuf_args(command: []const u8, start: usize) usize {
+    var cursor = start;
+    while (next_token(command, cursor)) |token| {
+        if (!std.mem.startsWith(u8, token.text, "-")) break;
+        cursor = token.end;
+    }
+    return cursor;
+}
+
+fn is_timeout_duration(token: []const u8) bool {
+    if (token.len == 0 or !is_ascii_digit(token[0])) return false;
+    var saw_dot = false;
+    for (token, 0..) |ch, i| {
+        if (is_ascii_digit(ch)) {
+            continue;
+        }
+        if (ch == '.' and !saw_dot and i + 1 < token.len) {
+            saw_dot = true;
+            continue;
+        }
+        if (i + 1 == token.len and (ch == 's' or ch == 'm' or ch == 'h' or ch == 'd')) {
+            return true;
+        }
+        return false;
+    }
+    return true;
+}
+
+fn is_ascii_lower(ch: u8) bool {
+    return ch >= 'a' and ch <= 'z';
+}
+
+fn is_ascii_upper(ch: u8) bool {
+    return ch >= 'A' and ch <= 'Z';
+}
+
+fn is_ascii_digit(ch: u8) bool {
+    return ch >= '0' and ch <= '9';
+}
+
+test "command analysis preserves prefix trust boundaries" {
+    const cases = [_]struct {
+        command: []const u8,
+        tail: []const u8,
+        base: ?[]const u8 = null,
+    }{
+        .{ .command = "grep foo bar.txt", .tail = "grep foo bar.txt", .base = "grep" },
+        .{ .command = "NODE_ENV=prod grep foo", .tail = "grep foo", .base = "grep" },
+        .{ .command = "MY_SECRET=x grep foo", .tail = "MY_SECRET=x grep foo" },
+        .{ .command = "bash -c 'echo hi'", .tail = "bash -c 'echo hi'" },
+        .{ .command = "nice grep foo", .tail = "grep foo" },
+        .{ .command = "timeout 5 grep foo bar", .tail = "grep foo bar" },
+        .{ .command = "env NODE_ENV=prod grep foo", .tail = "grep foo" },
+        .{ .command = "env -i grep foo", .tail = "env -i grep foo" },
+        .{ .command = "env MY_SECRET=x grep foo", .tail = "env MY_SECRET=x grep foo" },
+        .{ .command = "env grep foo", .tail = "env grep foo" },
+        .{ .command = "xargs grep foo", .tail = "xargs grep foo" },
+        .{ .command = "sudo rm -rf /", .tail = "sudo rm -rf /" },
+        .{ .command = "doas rm -rf /", .tail = "doas rm -rf /" },
+        .{ .command = "su -c 'rm -rf /'", .tail = "su -c 'rm -rf /'" },
+        .{ .command = " \t ", .tail = " \t " },
+        .{ .command = "grep foo\nrm bar", .tail = "grep foo\nrm bar" },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqualStrings(case.tail, analysis_command_tail(case.command));
+        const base = base_command_token(case.command);
+        if (case.base) |expected| {
+            try std.testing.expectEqualStrings(expected, base orelse return error.TestExpectedEqual);
+        } else {
+            try std.testing.expect(base == null);
+        }
+    }
+}
+
+test "base command token accepts only unambiguous identifiers" {
+    const cases = [_]struct {
+        command: []const u8,
+        expected: ?[]const u8,
+    }{
+        .{ .command = "python3 file.py", .expected = "python3" },
+        .{ .command = "[ -f foo ]", .expected = "[" },
+        .{ .command = "-rf /tmp", .expected = null },
+        .{ .command = "./script", .expected = null },
+        .{ .command = "123", .expected = null },
+        .{ .command = "foo.bar", .expected = null },
+        .{ .command = "] -f foo", .expected = null },
+    };
+    for (cases) |case| {
+        const actual = base_command_token(case.command);
+        if (case.expected) |expected| {
+            try std.testing.expectEqualStrings(expected, actual orelse return error.TestExpectedEqual);
+        } else {
+            try std.testing.expect(actual == null);
+        }
+    }
+}

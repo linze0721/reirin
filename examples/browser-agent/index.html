@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Browser agent · reirin examples</title>
+<main>
+  <h1>Browser agent</h1>
+  <p>libreirin runs in this browser through WebAssembly. Reload to start a new conversation.</p>
+  <p>The page calls an OpenAI-compatible Chat Completions provider directly. The provider must allow
+  cross-origin requests from this page. Nothing is saved; changing a field starts a new conversation.</p>
+  <form>
+    <label for="base-url">Provider base URL</label><br>
+    <input id="base-url" type="url" size="30" required value="http://localhost:11434/v1" autocomplete="off" spellcheck="false"><br>
+    <label for="model">Model</label><br>
+    <input id="model" size="30" required autocomplete="off" spellcheck="false"><br>
+    <label for="api-key">API key (optional)</label><br>
+    <input id="api-key" type="password" size="30" autocomplete="off" autocapitalize="none" spellcheck="false"><br>
+    <label for="prompt">Prompt</label><br>
+    <textarea id="prompt" name="prompt" rows="3" cols="30" required maxlength="2000">Explain WebAssembly in two sentences.</textarea><br>
+    <button disabled>Send</button>
+  </form>
+  <p role="status" id="status"></p>
+  <label for="reply">Reply</label><br>
+  <textarea id="reply" rows="12" cols="30" readonly></textarea>
+</main>
+<script type="module" src="/main.js"></script>
+</html>

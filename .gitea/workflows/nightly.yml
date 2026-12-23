@@ -1,0 +1,164 @@
+name: Nightly
+
+on:
+  schedule:
+    # 03:00 Asia/Shanghai, trusted main only.
+    - cron: 'TZ=Asia/Shanghai 0 3 * * *'
+  workflow_dispatch:
+
+jobs:
+  nightly:
+    if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+    runs-on: macos-arm64
+    steps:
+      - name: Check out the event commit
+        env:
+          GITEA_TOKEN: ${{ github.token }}
+          GITEA_SERVER_URL: ${{ github.server_url }}
+          GITEA_REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_SHA: ${{ github.sha }}
+          PR_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -eu
+          sha=$EVENT_SHA
+          if [ "$EVENT_NAME" = pull_request ]; then sha=$PR_SHA; fi
+          checkout_script=$(mktemp "$RUNNER_TEMP/reirin-checkout.XXXXXX")
+          trap 'rm -f "$checkout_script"' EXIT
+          # Bootstrap the shared checkout script from the same immutable commit.
+          attempt=1
+          while true; do
+            if curl --fail --silent --show-error --connect-timeout 15 --max-time 60 --user-agent 'Mozilla/5.0' \
+              --header "Authorization: token $GITEA_TOKEN" \
+              --output "$checkout_script" \
+              "${GITEA_SERVER_URL%/}/api/v1/repos/$GITEA_REPOSITORY/raw/scripts/ci/checkout.sh?ref=$sha"; then
+              break
+            fi
+            if [ "$attempt" -ge 5 ]; then exit 1; fi
+            attempt=$((attempt + 1))
+            sleep 2
+          done
+          bash "$checkout_script"
+      - name: Require private source repository and trusted main ref
+        env:
+          GITEA_TOKEN: ${{ github.token }}
+          GITEA_SERVER_URL: ${{ github.server_url }}
+          GITEA_REPOSITORY: ${{ github.repository }}
+          GITEA_REF: ${{ github.ref }}
+          EVENT_SHA: ${{ github.sha }}
+        run: |
+          set -eu
+          cd "$CI_CHECKOUT"
+          bun scripts/ci/release.ts --check-private --event nightly --commit "$EVENT_SHA"
+      - name: Build and publish nightly archives
+        env:
+          GITEA_TOKEN: ${{ github.token }}
+          GITEA_SERVER_URL: ${{ github.server_url }}
+          GITEA_REPOSITORY: ${{ github.repository }}
+          GITEA_REF: ${{ github.ref }}
+          REIRIN_RELEASE_REPOSITORY: ${{ vars.REIRIN_RELEASE_REPOSITORY }}
+          REIRIN_RELEASE_TOKEN: ${{ secrets.REIRIN_RELEASE_TOKEN }}
+          EVENT_SHA: ${{ github.sha }}
+          RELEASE_RUN_ID: ${{ github.run_id }}
+        run: |
+          set -eu
+          cd "$CI_CHECKOUT"
+          bun scripts/ci/release.ts nightly --commit "$EVENT_SHA" --run-id "$RELEASE_RUN_ID"
+      - name: Remove checkout and nightly temporary root
+        if: always()
+        run: |
+          set -eu
+          if [ -n "${CI_NIGHTLY_ROOT:-}" ]; then rm -rf "$CI_NIGHTLY_ROOT"; fi
+          if [ -n "${CI_CHECKOUT:-}" ]; then rm -rf "$CI_CHECKOUT"; fi
+
+  # Push gates run the full unit tier in Debug. This job runs it once a day in
+  # ReleaseSafe, the optimization shipped in releases. It never blocks publication.
+  release-safe-tests:
+    if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+    runs-on: macos-arm64
+    timeout-minutes: 90
+    steps:
+      - name: Check out the event commit
+        env:
+          GITEA_TOKEN: ${{ github.token }}
+          GITEA_SERVER_URL: ${{ github.server_url }}
+          GITEA_REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_SHA: ${{ github.sha }}
+        run: |
+          set -eu
+          checkout_script=$(mktemp "$RUNNER_TEMP/reirin-checkout.XXXXXX")
+          trap 'rm -f "$checkout_script"' EXIT
+          attempt=1
+          while true; do
+            if curl --fail --silent --show-error --connect-timeout 15 --max-time 60 --user-agent 'Mozilla/5.0' \
+              --header "Authorization: token $GITEA_TOKEN" \
+              --output "$checkout_script" \
+              "${GITEA_SERVER_URL%/}/api/v1/repos/$GITEA_REPOSITORY/raw/scripts/ci/checkout.sh?ref=$EVENT_SHA"; then
+              break
+            fi
+            if [ "$attempt" -ge 5 ]; then exit 1; fi
+            attempt=$((attempt + 1))
+            sleep 2
+          done
+          bash "$checkout_script"
+      - name: Run the full unit tier in ReleaseSafe
+        run: |
+          set -eu
+          cd "$CI_CHECKOUT"
+          # Cap jobs across roots to leave headroom for the other nightly jobs.
+          zig build test -Doptimize=ReleaseSafe -Dtest-shards=6 -j6 --test-timeout 5m
+      - name: Remove checkout
+        if: always()
+        run: |
+          set -eu
+          if [ -n "${CI_CHECKOUT:-}" ]; then rm -rf "$CI_CHECKOUT"; fi
+
+  # The Check workflow runs only a small non-TUI E2E subset, so TUI assertions
+  # can drift after UI changes. This job runs every deterministic corpus file
+  # against a fresh build. It never blocks publication; a failure names each
+  # failing scenario in the run log.
+  e2e:
+    if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+    runs-on: macos-arm64
+    timeout-minutes: 120
+    steps:
+      - name: Check out the event commit
+        env:
+          GITEA_TOKEN: ${{ github.token }}
+          GITEA_SERVER_URL: ${{ github.server_url }}
+          GITEA_REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_SHA: ${{ github.sha }}
+        run: |
+          set -eu
+          checkout_script=$(mktemp "$RUNNER_TEMP/reirin-checkout.XXXXXX")
+          trap 'rm -f "$checkout_script"' EXIT
+          attempt=1
+          while true; do
+            if curl --fail --silent --show-error --connect-timeout 15 --max-time 60 --user-agent 'Mozilla/5.0' \
+              --header "Authorization: token $GITEA_TOKEN" \
+              --output "$checkout_script" \
+              "${GITEA_SERVER_URL%/}/api/v1/repos/$GITEA_REPOSITORY/raw/scripts/ci/checkout.sh?ref=$EVENT_SHA"; then
+              break
+            fi
+            if [ "$attempt" -ge 5 ]; then exit 1; fi
+            attempt=$((attempt + 1))
+            sleep 2
+          done
+          bash "$checkout_script"
+      - name: Run the deterministic E2E corpus
+        run: |
+          set -eu
+          cd "$CI_CHECKOUT"
+          command -v tmux >/dev/null || { echo "tmux is required for the TUI E2E corpus" >&2; exit 1; }
+          zig build
+          (cd tests/e2e && bun install --frozen-lockfile)
+          output=$(mktemp -d "$RUNNER_TEMP/reirin-e2e.XXXXXX")
+          # Leave headroom on the 10-core runner for Bun, app processes and other jobs.
+          python3 -m scripts.pgso.corpus --manifest scripts/pgso/corpus.json --behavior "$output" --binary zig-out/bin/reirin --jobs 4
+      - name: Remove checkout
+        if: always()
+        run: |
+          set -eu
+          if [ -n "${CI_CHECKOUT:-}" ]; then rm -rf "$CI_CHECKOUT"; fi

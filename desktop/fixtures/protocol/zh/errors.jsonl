@@ -1,0 +1,2 @@
+{"jsonrpc":"2.0","id":800,"method":"_reirin/auth/login","params":{"account":"demo","password":"fixture-only"}}
+{"jsonrpc":"2.0","id":800,"error":{"code":-32000,"message":"账户名或密码不正确。","data":{"code":"auth_invalid_credentials"}}}

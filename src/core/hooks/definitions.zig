@@ -1,0 +1,196 @@
+const std = @import("std");
+const mem_utils = @import("../shared/mem_utils.zig");
+const types = @import("../shared/types.zig");
+const telemetry = @import("../telemetry/telemetry.zig");
+
+pub const HookKind = enum {
+    pre_tool_use,
+    stop,
+    post_turn_end,
+    attention_required,
+
+    pub fn definition(self: HookKind) HookDefinition {
+        return switch (self) {
+            .pre_tool_use => pre_tool_use,
+            .stop => stop,
+            .post_turn_end => post_turn_end,
+            .attention_required => attention_required,
+        };
+    }
+};
+
+pub const HookDefinition = struct {
+    lifecycle_event: []const u8,
+};
+
+pub const pre_tool_use = HookDefinition{
+    .lifecycle_event = "PreToolUse",
+};
+
+pub const stop = HookDefinition{
+    .lifecycle_event = "Stop",
+};
+
+pub const post_turn_end = HookDefinition{
+    .lifecycle_event = "PostTurnEnd",
+};
+
+pub const attention_required = HookDefinition{
+    .lifecycle_event = "AttentionRequired",
+};
+
+pub const ScopeKind = enum {
+    interactive,
+    ask,
+    acp,
+    subagent,
+};
+
+pub const Scope = struct {
+    kind: ScopeKind,
+    workspace_root: []const u8,
+    session_id: ?[]const u8 = null,
+    subagent_id: ?u64 = null,
+};
+
+pub const Invocation = struct {
+    scope: Scope,
+    turn_id: ?u64 = null,
+    telemetry_ctx: telemetry.Context = .{},
+};
+
+pub const Limits = struct {
+    pub const handler_name_bytes = 128;
+    pub const reason_bytes = 4 * 1024;
+    pub const context_bytes = 64 * 1024;
+    pub const arguments_json_bytes = 1024 * 1024;
+};
+
+pub const RegistrationError = error{
+    EmptyHandlerName,
+    HandlerNameTooLong,
+    InvalidHandlerName,
+    DuplicateHandlerName,
+    RuntimeFrozen,
+};
+
+pub const HandlerError = error{
+    Failed,
+    Cancelled,
+};
+
+pub const MutationDispatchError = error{
+    OutOfMemory,
+    HandlerFailed,
+    Cancelled,
+    InvalidHandlerOutput,
+    HandlerOutputTooLarge,
+};
+
+pub const PreToolUseInput = struct {
+    invocation: Invocation,
+    step_index: usize,
+    call_id: []const u8,
+    tool_name: []const u8,
+    arguments_json: []const u8,
+};
+
+pub const PreToolUseAction = union(enum) {
+    continue_,
+    rewrite_arguments: []const u8,
+    block: []const u8,
+};
+
+pub const PreToolUseOutcome = union(enum) {
+    unchanged,
+    rewritten: []u8,
+    blocked: []u8,
+
+    pub fn deinit(self: *PreToolUseOutcome, alloc: std.mem.Allocator) void {
+        switch (self.*) {
+            .rewritten => |arguments_json| mem_utils.free(alloc, arguments_json),
+            .blocked => |reason| mem_utils.free(alloc, reason),
+            .unchanged => {},
+        }
+        self.* = .unchanged;
+    }
+};
+
+pub const PreToolUseHandler = struct {
+    name: []const u8,
+    ctx: *anyopaque,
+    run: *const fn (
+        ctx: *anyopaque,
+        input: PreToolUseInput,
+    ) HandlerError!PreToolUseAction,
+};
+
+pub const StopInput = struct {
+    invocation: Invocation,
+    step_index: usize,
+    assistant_text: []const u8,
+    provider_disposition: types.ProviderCompletionDisposition,
+    can_continue: bool,
+};
+
+pub const StopAction = union(enum) {
+    allow,
+    continue_once: []const u8,
+};
+
+pub const StopOutcome = union(enum) {
+    allow,
+    continue_once: []u8,
+
+    pub fn deinit(self: *StopOutcome, alloc: std.mem.Allocator) void {
+        switch (self.*) {
+            .continue_once => |context| mem_utils.free(alloc, context),
+            .allow => {},
+        }
+        self.* = .allow;
+    }
+};
+
+pub const StopHandler = struct {
+    name: []const u8,
+    ctx: *anyopaque,
+    run: *const fn (
+        ctx: *anyopaque,
+        input: StopInput,
+    ) HandlerError!StopAction,
+};
+
+pub const PostTurnEndInput = struct {
+    invocation: Invocation,
+    outcome: types.TurnPresentationOutcome,
+    provider_disposition: ?types.ProviderCompletionDisposition = null,
+};
+
+pub const PostTurnEndHandler = struct {
+    name: []const u8,
+    ctx: *anyopaque,
+    run: *const fn (
+        ctx: *anyopaque,
+        input: PostTurnEndInput,
+    ) HandlerError!void,
+};
+
+pub const AttentionKind = enum {
+    permission,
+    question,
+    route_recovery,
+};
+
+pub const AttentionRequiredInput = struct {
+    invocation: Invocation,
+    kind: AttentionKind,
+};
+
+pub const AttentionRequiredHandler = struct {
+    name: []const u8,
+    ctx: *anyopaque,
+    run: *const fn (
+        ctx: *anyopaque,
+        input: AttentionRequiredInput,
+    ) HandlerError!void,
+};

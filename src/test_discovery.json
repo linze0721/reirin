@@ -1,0 +1,2751 @@
+{
+  "version": 1,
+  "roots": {
+    "reirin": {
+      "source": "src/main.zig",
+      "discovery": "src/test_discovery.zig",
+      "tier": "fast+full"
+    },
+    "telemetry": {
+      "source": "src/telemetry_tests.zig",
+      "discovery": "src/telemetry_test_discovery.zig",
+      "tier": "fast+full"
+    },
+    "http_proxy": {
+      "source": "src/core/shared/http_proxy.zig",
+      "discovery": "src/core/shared/http_proxy.zig",
+      "tier": "fast+full"
+    },
+    "computer_protocol": {
+      "source": "src/core/computer/protocol.zig",
+      "discovery": "src/core/computer/protocol.zig",
+      "tier": "fast+full"
+    },
+    "test_tier": {
+      "source": "src/test_tier.zig",
+      "discovery": "src/test_tier.zig",
+      "tier": "fast+full"
+    },
+    "computer_helper": {
+      "source": "src/computer_helper/main.zig",
+      "discovery": "src/computer_helper/test_discovery.zig",
+      "tier": "fast+full"
+    },
+    "computer_x11": {
+      "source": "src/computer_helper/platform/x11_wire.zig",
+      "discovery": "src/computer_helper/platform/x11_wire.zig",
+      "tier": "fast+full",
+      "platforms": [
+        "linux"
+      ]
+    },
+    "javascript": {
+      "source": "src/core/execution/javascript/runner.zig",
+      "discovery": "src/core/execution/javascript/runner.zig",
+      "tier": "full"
+    },
+    "lua": {
+      "source": "src/core/execution/lua/runner.zig",
+      "discovery": "src/core/execution/lua/runner.zig",
+      "tier": "full"
+    },
+    "python": {
+      "source": "src/core/execution/python/runner.zig",
+      "discovery": "src/core/execution/python/runner.zig",
+      "tier": "full"
+    }
+  },
+  "modules": {
+    "http_proxy": "src/core/shared/http_proxy.zig",
+    "computer_protocol": "src/core/computer/protocol.zig",
+    "computer_x11": "src/computer_helper/platform/x11_wire.zig",
+    "test_tier": "src/test_tier.zig",
+    "otlp": "src/core/telemetry/otlp.zig"
+  },
+  "files": {
+    "src/core/i18n/messages/app_commands.zig": {
+      "root": "reirin",
+      "import": "core/i18n/messages/app_commands.zig"
+    },
+    "src/core/agent/root_turn_events.zig": {
+      "root": "reirin",
+      "import": "core/agent/root_turn_events.zig"
+    },
+    "src/core/app/provider_addition_runtime.zig": {
+      "root": "reirin",
+      "import": "core/app/provider_addition_runtime.zig"
+    },
+    "src/core/host/connection_capture.zig": {
+      "root": "reirin",
+      "import": "core/host/connection_capture.zig"
+    },
+    "src/core/host/engine/side_services.zig": {
+      "root": "reirin",
+      "import": "core/host/engine/side_services.zig"
+    },
+    "src/core/host/snapshot_transport.zig": {
+      "root": "reirin",
+      "import": "core/host/snapshot_transport.zig"
+    },
+    "src/core/host/snapshot_value.zig": {
+      "root": "reirin",
+      "import": "core/host/snapshot_value.zig"
+    },
+    "src/core/shared/prepared_send.zig": {
+      "root": "reirin",
+      "import": "core/shared/prepared_send.zig"
+    },
+    "src/core/shared/outbound_fifo.zig": {
+      "root": "reirin",
+      "import": "core/shared/outbound_fifo.zig"
+    },
+    "src/restricted_host.zig": {
+      "root": "reirin",
+      "import": "restricted_host.zig"
+    },
+    "src/core/app/full_access_warning.zig": {
+      "root": "reirin",
+      "import": "core/app/full_access_warning.zig"
+    },
+    "src/core/app/preframe_presentation.zig": {
+      "root": "reirin",
+      "import": "core/app/preframe_presentation.zig"
+    },
+    "src/core/app/debug_options.zig": {
+      "root": "reirin",
+      "import": "core/app/debug_options.zig"
+    },
+    "src/core/auth/auth_transition.zig": {
+      "root": "reirin",
+      "import": "core/auth/auth_transition.zig"
+    },
+    "src/core/host/engine/startup_config.zig": {
+      "root": "reirin",
+      "import": "core/host/engine/startup_config.zig"
+    },
+    "src/core/host/startup.zig": {
+      "root": "reirin",
+      "import": "core/host/startup.zig"
+    },
+    "src/core/app/daemon_app.zig": {
+      "root": "reirin",
+      "import": "core/app/daemon_app.zig"
+    },
+    "src/core/app/daemon_intents.zig": {
+      "root": "reirin",
+      "import": "core/app/daemon_intents.zig"
+    },
+    "src/core/i18n/messages/daemon.zig": {
+      "root": "reirin",
+      "import": "core/i18n/messages/daemon.zig"
+    },
+    "src/client/blob_fetch.zig": {
+      "root": "reirin",
+      "import": "client/blob_fetch.zig"
+    },
+    "src/client/connection.zig": {
+      "root": "reirin",
+      "import": "client/connection.zig"
+    },
+    "src/client/store.zig": {
+      "root": "reirin",
+      "import": "client/store.zig"
+    },
+    "src/core/host/engine/startup_assembly.zig": {
+      "root": "reirin",
+      "import": "core/host/engine/startup_assembly.zig"
+    },
+    "src/core/daemon/server.zig": {
+      "root": "reirin",
+      "import": "core/daemon/server.zig"
+    },
+    "src/core/daemon/endpoint.zig": {
+      "root": "reirin",
+      "import": "core/daemon/endpoint.zig"
+    },
+    "src/core/daemon/failure_text.zig": {
+      "root": "reirin",
+      "import": "core/daemon/failure_text.zig"
+    },
+    "src/core/daemon/endpoint_unix.zig": {
+      "root": "reirin",
+      "import": "core/daemon/endpoint_unix.zig",
+      "platforms": [
+        "linux",
+        "macos"
+      ]
+    },
+    "src/core/daemon/endpoint_windows.zig": {
+      "root": "reirin",
+      "import": "core/daemon/endpoint_windows.zig",
+      "platforms": [
+        "windows"
+      ]
+    },
+    "src/core/daemon/launcher.zig": {
+      "root": "reirin",
+      "import": "core/daemon/launcher.zig"
+    },
+    "src/core/daemon/cli.zig": {
+      "root": "reirin",
+      "import": "core/daemon/cli.zig"
+    },
+    "src/core/daemon/autostart.zig": {
+      "root": "reirin",
+      "import": "core/daemon/autostart.zig"
+    },
+    "src/core/daemon/lifecycle.zig": {
+      "root": "reirin",
+      "import": "core/daemon/lifecycle.zig"
+    },
+    "src/core/shared/jsonrpc.zig": {
+      "root": "reirin",
+      "import": "core/shared/jsonrpc.zig"
+    },
+    "src/core/host/engine/libreirin_steering.zig": {
+      "root": "reirin",
+      "import": "core/host/engine/libreirin_steering.zig"
+    },
+    "src/core/host/engine/mcp_servers.zig": {
+      "root": "reirin",
+      "import": "core/host/engine/mcp_servers.zig"
+    },
+    "src/core/host/engine/orchestration.zig": {
+      "root": "reirin",
+      "import": "core/host/engine/orchestration.zig"
+    },
+    "src/core/host/engine/prompt.zig": {
+      "root": "reirin",
+      "import": "core/host/engine/prompt.zig"
+    },
+    "src/core/host/engine/runtime.zig": {
+      "root": "reirin",
+      "import": "core/host/engine/runtime.zig"
+    },
+    "src/core/host/engine/sessions.zig": {
+      "root": "reirin",
+      "import": "core/host/engine/sessions.zig"
+    },
+    "src/core/host/engine/types.zig": {
+      "root": "reirin",
+      "import": "core/host/engine/types.zig"
+    },
+    "src/core/host/acp.zig": {
+      "root": "reirin",
+      "import": "core/host/acp.zig"
+    },
+    "src/builtins/browser_workspace_tools.zig": {
+      "root": "reirin",
+      "import": "builtins/browser_workspace_tools.zig"
+    },
+    "src/builtins/commands.zig": {
+      "root": "reirin",
+      "import": "builtins/commands.zig"
+    },
+    "src/builtins/context.zig": {
+      "root": "reirin",
+      "import": "builtins/context.zig"
+    },
+    "src/builtins/hooks/herdr.zig": {
+      "root": "reirin",
+      "import": "builtins/hooks/herdr.zig"
+    },
+    "src/builtins/hooks/notifications.zig": {
+      "root": "reirin",
+      "import": "builtins/hooks/notifications.zig"
+    },
+    "src/builtins/mcp.zig": {
+      "root": "reirin",
+      "import": "builtins/mcp.zig"
+    },
+    "src/builtins/skills.zig": {
+      "root": "reirin",
+      "import": "builtins/skills.zig"
+    },
+    "src/builtins/tools.zig": {
+      "root": "reirin",
+      "import": "builtins/tools.zig"
+    },
+    "src/computer_helper/control.zig": {
+      "root": "computer_helper",
+      "import": "control.zig"
+    },
+    "src/computer_helper/image.zig": {
+      "root": "computer_helper",
+      "import": "image.zig"
+    },
+    "src/computer_helper/journal.zig": {
+      "root": "computer_helper",
+      "import": "journal.zig"
+    },
+    "src/computer_helper/local_server.zig": {
+      "root": "computer_helper",
+      "import": "local_server.zig"
+    },
+    "src/computer_helper/observe.zig": {
+      "root": "computer_helper",
+      "import": "observe.zig"
+    },
+    "src/computer_helper/platform/atspi.zig": {
+      "root": "computer_helper",
+      "import": "platform/atspi.zig",
+      "platforms": [
+        "linux"
+      ]
+    },
+    "src/computer_helper/platform/dbus.zig": {
+      "root": "computer_helper",
+      "import": "platform/dbus.zig",
+      "platforms": [
+        "linux"
+      ]
+    },
+    "src/computer_helper/platform/macos.zig": {
+      "root": "computer_helper",
+      "import": "platform/macos.zig"
+    },
+    "src/computer_helper/platform/windows.zig": {
+      "root": "computer_helper",
+      "import": "platform/windows.zig"
+    },
+    "src/computer_helper/platform/windows_preview.zig": {
+      "root": "computer_helper",
+      "import": "platform/windows_preview.zig"
+    },
+    "src/computer_helper/platform/windows_uia.zig": {
+      "root": "computer_helper",
+      "import": "platform/windows_uia.zig"
+    },
+    "src/computer_helper/platform/windows_uia_abi.zig": {
+      "root": "computer_helper",
+      "import": "platform/windows_uia_abi.zig"
+    },
+    "src/computer_helper/platform/windows_virtual.zig": {
+      "root": "computer_helper",
+      "import": "platform/windows_virtual.zig"
+    },
+    "src/computer_helper/platform/x11.zig": {
+      "root": "computer_helper",
+      "import": "platform/x11.zig",
+      "platforms": [
+        "linux"
+      ]
+    },
+    "src/computer_helper/platform/x11_wire.zig": {
+      "root": "computer_x11",
+      "import": null
+    },
+    "src/computer_helper/server.zig": {
+      "root": "computer_helper",
+      "import": "server.zig"
+    },
+    "src/core/agent/agent_runtime.zig": {
+      "root": "reirin",
+      "import": "core/agent/agent_runtime.zig"
+    },
+    "src/core/agent/assistant_presentation.zig": {
+      "root": "reirin",
+      "import": "core/agent/assistant_presentation.zig"
+    },
+    "src/core/agent/execution_memory.zig": {
+      "root": "reirin",
+      "import": "core/agent/execution_memory.zig"
+    },
+    "src/core/agent/presentation/code_highlight.zig": {
+      "root": "reirin",
+      "import": "core/agent/presentation/code_highlight.zig"
+    },
+    "src/core/agent/presentation/code_highlight_languages.zig": {
+      "root": "reirin",
+      "import": "core/agent/presentation/code_highlight_languages.zig"
+    },
+    "src/core/agent/presentation/unicode_classes.zig": {
+      "root": "reirin",
+      "import": "core/agent/presentation/unicode_classes.zig"
+    },
+    "src/core/agent/question_answer.zig": {
+      "root": "reirin",
+      "import": "core/agent/question_answer.zig"
+    },
+    "src/core/agent/question_prompt.zig": {
+      "root": "reirin",
+      "import": "core/agent/question_prompt.zig"
+    },
+    "src/core/agent/root_observation.zig": {
+      "root": "reirin",
+      "import": "core/agent/root_observation.zig"
+    },
+    "src/core/agent/root_turn_coordinator.zig": {
+      "root": "reirin",
+      "import": "core/agent/root_turn_coordinator.zig"
+    },
+    "src/core/agent/runtime/agent.zig": {
+      "root": "reirin",
+      "import": "core/agent/runtime/agent.zig"
+    },
+    "src/core/agent/runtime/assistant_stream.zig": {
+      "root": "reirin",
+      "import": "core/agent/runtime/assistant_stream.zig"
+    },
+    "src/core/agent/runtime/checkpoint.zig": {
+      "root": "reirin",
+      "import": "core/agent/runtime/checkpoint.zig"
+    },
+    "src/core/agent/runtime/code_action.zig": {
+      "root": "reirin",
+      "import": "core/agent/runtime/code_action.zig"
+    },
+    "src/core/agent/runtime/compaction_policy.zig": {
+      "root": "reirin",
+      "import": "core/agent/runtime/compaction_policy.zig"
+    },
+    "src/core/agent/runtime/context_compaction.zig": {
+      "root": "reirin",
+      "import": "core/agent/runtime/context_compaction.zig"
+    },
+    "src/core/agent/runtime/context_compaction_state.zig": {
+      "root": "reirin",
+      "import": "core/agent/runtime/context_compaction_state.zig"
+    },
+    "src/core/agent/runtime/context_deltas.zig": {
+      "root": "reirin",
+      "import": "core/agent/runtime/context_deltas.zig"
+    },
+    "src/core/agent/runtime/execution_memory.zig": {
+      "root": "reirin",
+      "import": "core/agent/runtime/execution_memory.zig"
+    },
+    "src/core/agent/runtime/gateway_step.zig": {
+      "root": "reirin",
+      "import": "core/agent/runtime/gateway_step.zig"
+    },
+    "src/core/agent/runtime/handoff_compaction.zig": {
+      "root": "reirin",
+      "import": "core/agent/runtime/handoff_compaction.zig"
+    },
+    "src/core/agent/runtime/buffer_compaction.zig": {
+      "root": "reirin",
+      "import": "core/agent/runtime/buffer_compaction.zig"
+    },
+    "src/core/agent/runtime/image_provider.zig": {
+      "root": "reirin",
+      "import": "core/agent/runtime/image_provider.zig"
+    },
+    "src/core/agent/runtime/lifecycle.zig": {
+      "root": "reirin",
+      "import": "core/agent/runtime/lifecycle.zig"
+    },
+    "src/core/agent/runtime/ask_model_executor.zig": {
+      "root": "reirin",
+      "import": "core/agent/runtime/ask_model_executor.zig"
+    },
+    "src/core/agent/runtime/assembly_fingerprint.zig": {
+      "root": "reirin",
+      "import": "core/agent/runtime/assembly_fingerprint.zig"
+    },
+    "src/core/agent/runtime/closeout_gate.zig": {
+      "root": "reirin",
+      "import": "core/agent/runtime/closeout_gate.zig"
+    },
+    "src/core/agent/runtime/model_response_recovery.zig": {
+      "root": "reirin",
+      "import": "core/agent/runtime/model_response_recovery.zig"
+    },
+    "src/core/agent/runtime/orchestrator.zig": {
+      "root": "reirin",
+      "import": "core/agent/runtime/orchestrator.zig"
+    },
+    "src/core/agent/runtime/parallel_execution.zig": {
+      "root": "reirin",
+      "import": "core/agent/runtime/parallel_execution.zig"
+    },
+    "src/core/agent/runtime/prompt_context.zig": {
+      "root": "reirin",
+      "import": "core/agent/runtime/prompt_context.zig"
+    },
+    "src/core/agent/runtime/prompt_loop_provider.zig": {
+      "root": "reirin",
+      "import": "core/agent/runtime/prompt_loop_provider.zig"
+    },
+    "src/core/agent/runtime/read_supersession.zig": {
+      "root": "reirin",
+      "import": "core/agent/runtime/read_supersession.zig"
+    },
+    "src/core/agent/runtime/shell_read_identity.zig": {
+      "root": "reirin",
+      "import": "core/agent/runtime/shell_read_identity.zig"
+    },
+    "src/core/agent/runtime/snapcompact_compaction.zig": {
+      "root": "reirin",
+      "import": "core/agent/runtime/snapcompact_compaction.zig"
+    },
+    "src/core/agent/runtime/speculation_scan.zig": {
+      "root": "reirin",
+      "import": "core/agent/runtime/speculation_scan.zig"
+    },
+    "src/core/agent/runtime/telemetry.zig": {
+      "root": "reirin",
+      "import": "core/agent/runtime/telemetry.zig"
+    },
+    "src/core/agent/runtime/tests/child_interrupt_flow.zig": {
+      "root": "reirin",
+      "import": "core/agent/runtime/tests/child_interrupt_flow.zig"
+    },
+    "src/core/agent/runtime/tests/code_mode.zig": {
+      "root": "reirin",
+      "import": "core/agent/runtime/tests/code_mode.zig"
+    },
+    "src/core/agent/runtime/tests/compaction_adapter_images.zig": {
+      "root": "reirin",
+      "import": "core/agent/runtime/tests/compaction_adapter_images.zig"
+    },
+    "src/core/agent/runtime/tests/context_delta_flow.zig": {
+      "root": "reirin",
+      "import": "core/agent/runtime/tests/context_delta_flow.zig"
+    },
+    "src/core/agent/runtime/tests/finalization_flow.zig": {
+      "root": "reirin",
+      "import": "core/agent/runtime/tests/finalization_flow.zig"
+    },
+    "src/core/agent/runtime/tests/gateway_flow.zig": {
+      "root": "reirin",
+      "import": "core/agent/runtime/tests/gateway_flow.zig"
+    },
+    "src/core/agent/runtime/tests/host_reminder_flow.zig": {
+      "root": "reirin",
+      "import": "core/agent/runtime/tests/host_reminder_flow.zig"
+    },
+    "src/core/agent/runtime/tests/interruption_flow.zig": {
+      "root": "reirin",
+      "import": "core/agent/runtime/tests/interruption_flow.zig"
+    },
+    "src/core/agent/runtime/tests/mcp_tool_prefix_flow.zig": {
+      "root": "reirin",
+      "import": "core/agent/runtime/tests/mcp_tool_prefix_flow.zig"
+    },
+    "src/core/agent/runtime/tests/prefix_freeze_flow.zig": {
+      "root": "reirin",
+      "import": "core/agent/runtime/tests/prefix_freeze_flow.zig"
+    },
+    "src/core/agent/runtime/tests/projection_stability_flow.zig": {
+      "root": "reirin",
+      "import": "core/agent/runtime/tests/projection_stability_flow.zig"
+    },
+    "src/core/agent/runtime/tests/resume_cache_flow.zig": {
+      "root": "reirin",
+      "import": "core/agent/runtime/tests/resume_cache_flow.zig"
+    },
+    "src/core/agent/runtime/tests/review_scope_flow.zig": {
+      "root": "reirin",
+      "import": "core/agent/runtime/tests/review_scope_flow.zig"
+    },
+    "src/core/agent/runtime/tests/tool_flow.zig": {
+      "root": "reirin",
+      "import": "core/agent/runtime/tests/tool_flow.zig"
+    },
+    "src/core/agent/runtime/tool_admission.zig": {
+      "root": "reirin",
+      "import": "core/agent/runtime/tool_admission.zig"
+    },
+    "src/core/agent/runtime/tool_presentation.zig": {
+      "root": "reirin",
+      "import": "core/agent/runtime/tool_presentation.zig"
+    },
+    "src/core/agent/runtime/turn_capture.zig": {
+      "root": "reirin",
+      "import": "core/agent/runtime/turn_capture.zig"
+    },
+    "src/core/agent/runtime/look_contracts.zig": {
+      "root": "reirin",
+      "import": "core/agent/runtime/look_contracts.zig"
+    },
+    "src/core/agent/side_agent.zig": {
+      "root": "reirin",
+      "import": "core/agent/side_agent.zig"
+    },
+    "src/core/agent/stream_provider.zig": {
+      "root": "reirin",
+      "import": "core/agent/stream_provider.zig"
+    },
+    "src/core/agent/tool_preparation.zig": {
+      "root": "reirin",
+      "import": "core/agent/tool_preparation.zig"
+    },
+    "src/core/agent/turn_evidence.zig": {
+      "root": "reirin",
+      "import": "core/agent/turn_evidence.zig"
+    },
+    "src/core/agent/worker_runtime.zig": {
+      "root": "reirin",
+      "import": "core/agent/worker_runtime.zig"
+    },
+    "src/core/shared/feature_job.zig": {
+      "root": "reirin",
+      "import": "core/shared/feature_job.zig"
+    },
+    "src/core/app/app_lifecycle.zig": {
+      "root": "reirin",
+      "import": "core/app/app_lifecycle.zig"
+    },
+    "src/core/app/app_permission_runtime.zig": {
+      "root": "reirin",
+      "import": "core/app/app_permission_runtime.zig"
+    },
+    "src/core/app/app_runtime_setup.zig": {
+      "root": "reirin",
+      "import": "core/app/app_runtime_setup.zig"
+    },
+    "src/core/update/service.zig": {
+      "root": "reirin",
+      "import": "core/update/service.zig"
+    },
+    "src/core/host/engine/model_cache.zig": {
+      "root": "reirin",
+      "import": "core/host/engine/model_cache.zig"
+    },
+    "src/core/app/progress_panel_focus.zig": {
+      "root": "reirin",
+      "import": "core/app/progress_panel_focus.zig"
+    },
+    "src/core/host/prompt_correction_runtime.zig": {
+      "root": "reirin",
+      "import": "core/host/prompt_correction_runtime.zig"
+    },
+    "src/core/host/admission.zig": {
+      "root": "reirin",
+      "import": "core/host/admission.zig"
+    },
+    "src/core/app/prompt_history_runtime.zig": {
+      "root": "reirin",
+      "import": "core/app/prompt_history_runtime.zig"
+    },
+    "src/core/app/provider_runtime.zig": {
+      "root": "reirin",
+      "import": "core/app/provider_runtime.zig"
+    },
+    "src/core/auth/auth_runtime.zig": {
+      "root": "reirin",
+      "import": "core/auth/auth_runtime.zig"
+    },
+    "src/core/auth/credential_authority.zig": {
+      "root": "reirin",
+      "import": "core/auth/credential_authority.zig"
+    },
+    "src/core/auth/credentials.zig": {
+      "root": "reirin",
+      "import": "core/auth/credentials.zig"
+    },
+    "src/core/auth/provider_keys.zig": {
+      "root": "reirin",
+      "import": "core/auth/provider_keys.zig"
+    },
+    "src/core/cli/acp_runner.zig": {
+      "root": "reirin",
+      "import": "core/cli/acp_runner.zig"
+    },
+    "src/core/cli/cli_ask.zig": {
+      "root": "reirin",
+      "import": "core/cli/cli_ask.zig"
+    },
+    "src/core/cli/cli_replay.zig": {
+      "root": "reirin",
+      "import": "core/cli/cli_replay.zig"
+    },
+    "src/core/cli/cli_surface.zig": {
+      "root": "reirin",
+      "import": "core/cli/cli_surface.zig"
+    },
+    "src/core/cli/doctor_runtime.zig": {
+      "root": "reirin",
+      "import": "core/cli/doctor_runtime.zig"
+    },
+    "src/core/cli/provider_args.zig": {
+      "root": "reirin",
+      "import": "core/cli/provider_args.zig"
+    },
+    "src/core/cli/usage_cli_runtime.zig": {
+      "root": "reirin",
+      "import": "core/cli/usage_cli_runtime.zig"
+    },
+    "src/core/computer/client.zig": {
+      "root": "reirin",
+      "import": "core/computer/client.zig"
+    },
+    "src/core/computer/contract.zig": {
+      "root": "reirin",
+      "import": "core/computer/contract.zig"
+    },
+    "src/core/computer/local_endpoint.zig": {
+      "root": "reirin",
+      "import": "core/computer/local_endpoint.zig"
+    },
+    "src/core/computer/machines.zig": {
+      "root": "reirin",
+      "import": "core/computer/machines.zig"
+    },
+    "src/core/computer/native.zig": {
+      "root": "reirin",
+      "import": "core/computer/native.zig"
+    },
+    "src/core/computer/native_history.zig": {
+      "root": "reirin",
+      "import": "core/computer/native_history.zig"
+    },
+    "src/core/computer/native_turn.zig": {
+      "root": "reirin",
+      "import": "core/computer/native_turn.zig"
+    },
+    "src/core/computer/protocol.zig": {
+      "root": "computer_protocol",
+      "import": null
+    },
+    "src/core/computer/runtime.zig": {
+      "root": "reirin",
+      "import": "core/computer/runtime.zig"
+    },
+    "src/core/computer/screenshots.zig": {
+      "root": "reirin",
+      "import": "core/computer/screenshots.zig"
+    },
+    "src/core/computer/status.zig": {
+      "root": "reirin",
+      "import": "core/computer/status.zig"
+    },
+    "src/core/config/agent_steps.zig": {
+      "root": "reirin",
+      "import": "core/config/agent_steps.zig"
+    },
+    "src/core/config/config_runtime.zig": {
+      "root": "reirin",
+      "import": "core/config/config_runtime.zig"
+    },
+    "src/core/config/configured_provider.zig": {
+      "root": "reirin",
+      "import": "core/config/configured_provider.zig"
+    },
+    "src/core/config/context_limits.zig": {
+      "root": "reirin",
+      "import": "core/config/context_limits.zig"
+    },
+    "src/core/config/git_style.zig": {
+      "root": "reirin",
+      "import": "core/config/git_style.zig"
+    },
+    "src/core/config/model_provider.zig": {
+      "root": "reirin",
+      "import": "core/config/model_provider.zig"
+    },
+    "src/core/config/model_query.zig": {
+      "root": "reirin",
+      "import": "core/config/model_query.zig"
+    },
+    "src/core/config/motion_level.zig": {
+      "root": "reirin",
+      "import": "core/config/motion_level.zig"
+    },
+    "src/core/config/project_settings.zig": {
+      "root": "reirin",
+      "import": "core/config/project_settings.zig"
+    },
+    "src/core/config/provider_addition.zig": {
+      "root": "reirin",
+      "import": "core/config/provider_addition.zig"
+    },
+    "src/core/config/settings_catalog.zig": {
+      "root": "reirin",
+      "import": "core/config/settings_catalog.zig"
+    },
+    "src/core/config/settings_store.zig": {
+      "root": "reirin",
+      "import": "core/config/settings_store.zig"
+    },
+    "src/core/config/test_config.zig": {
+      "root": "reirin",
+      "import": "core/config/test_config.zig"
+    },
+    "src/core/crew/collector.zig": {
+      "root": "reirin",
+      "import": "core/crew/collector.zig"
+    },
+    "src/core/crew/ledger.zig": {
+      "root": "reirin",
+      "import": "core/crew/ledger.zig"
+    },
+    "src/core/crew/live.zig": {
+      "root": "reirin",
+      "import": "core/crew/live.zig"
+    },
+    "src/core/crew/memorial.zig": {
+      "root": "reirin",
+      "import": "core/crew/memorial.zig"
+    },
+    "src/core/crew/memorial_store.zig": {
+      "root": "reirin",
+      "import": "core/crew/memorial_store.zig"
+    },
+    "src/core/crew/model.zig": {
+      "root": "reirin",
+      "import": "core/crew/model.zig"
+    },
+    "src/core/crew/presence.zig": {
+      "root": "reirin",
+      "import": "core/crew/presence.zig"
+    },
+    "src/core/crew/roster.zig": {
+      "root": "reirin",
+      "import": "core/crew/roster.zig"
+    },
+    "src/core/crew/rules.zig": {
+      "root": "reirin",
+      "import": "core/crew/rules.zig"
+    },
+    "src/core/crew/snapshot.zig": {
+      "root": "reirin",
+      "import": "core/crew/snapshot.zig"
+    },
+    "src/core/crew/store.zig": {
+      "root": "reirin",
+      "import": "core/crew/store.zig"
+    },
+    "src/core/execution/command_contract.zig": {
+      "root": "reirin",
+      "import": "core/execution/command_contract.zig"
+    },
+    "src/core/execution/command_environment.zig": {
+      "root": "reirin",
+      "import": "core/execution/command_environment.zig"
+    },
+    "src/core/execution/command_runner.zig": {
+      "root": "reirin",
+      "import": "core/execution/command_runner.zig"
+    },
+    "src/core/execution/detached_process.zig": {
+      "root": "reirin",
+      "import": "core/execution/detached_process.zig"
+    },
+    "src/core/execution/javascript/tests.zig": {
+      "root": "javascript",
+      "import": "tests.zig"
+    },
+    "src/core/execution/lua/tests.zig": {
+      "root": "lua",
+      "import": "tests.zig"
+    },
+    "src/core/execution/managed_execution.zig": {
+      "root": "reirin",
+      "import": "core/execution/managed_execution.zig"
+    },
+    "src/core/execution/managed_execution_contract.zig": {
+      "root": "reirin",
+      "import": "core/execution/managed_execution_contract.zig"
+    },
+    "src/core/execution/process_identity.zig": {
+      "root": "reirin",
+      "import": "core/execution/process_identity.zig"
+    },
+    "src/core/execution/process_tree.zig": {
+      "root": "reirin",
+      "import": "core/execution/process_tree.zig"
+    },
+    "src/core/execution/python/native.zig": {
+      "root": "python",
+      "import": "native.zig"
+    },
+    "src/core/execution/python/tests.zig": {
+      "root": "python",
+      "import": "tests.zig"
+    },
+    "src/core/execution/router.zig": {
+      "root": "reirin",
+      "import": "core/execution/router.zig"
+    },
+    "src/core/github/github_publish.zig": {
+      "root": "reirin",
+      "import": "core/github/github_publish.zig"
+    },
+    "src/core/github/github_workflows.zig": {
+      "root": "reirin",
+      "import": "core/github/github_workflows.zig"
+    },
+    "src/core/hooks/runtime.zig": {
+      "root": "reirin",
+      "import": "core/hooks/runtime.zig"
+    },
+    "src/core/host/background.zig": {
+      "root": "reirin",
+      "import": "core/host/background.zig"
+    },
+    "src/core/host/blob_cache.zig": {
+      "root": "reirin",
+      "import": "core/host/blob_cache.zig"
+    },
+    "src/core/host/blob_leases.zig": {
+      "root": "reirin",
+      "import": "core/host/blob_leases.zig"
+    },
+    "src/core/host/environment.zig": {
+      "root": "reirin",
+      "import": "core/host/environment.zig"
+    },
+    "src/core/host/history.zig": {
+      "root": "reirin",
+      "import": "core/host/history.zig"
+    },
+    "src/core/host/host.zig": {
+      "root": "reirin",
+      "import": "core/host/host.zig"
+    },
+    "src/core/host/transcript.zig": {
+      "root": "reirin",
+      "import": "core/host/transcript.zig"
+    },
+    "src/core/host/progress_projection.zig": {
+      "root": "reirin",
+      "import": "core/host/progress_projection.zig"
+    },
+    "src/core/host/event_log.zig": {
+      "root": "reirin",
+      "import": "core/host/event_log.zig"
+    },
+    "src/core/host/encode.zig": {
+      "root": "reirin",
+      "import": "core/host/encode.zig"
+    },
+    "src/core/host/fixtures.zig": {
+      "root": "reirin",
+      "import": "core/host/fixtures.zig"
+    },
+    "src/core/host/command_extensions.zig": {
+      "root": "reirin",
+      "import": "core/host/command_extensions.zig"
+    },
+    "src/core/host/command_runtime.zig": {
+      "root": "reirin",
+      "import": "core/host/command_runtime.zig"
+    },
+    "src/core/host/command_services.zig": {
+      "root": "reirin",
+      "import": "core/host/command_services.zig"
+    },
+    "src/core/host/command_policy.zig": {
+      "root": "reirin",
+      "import": "core/host/command_policy.zig"
+    },
+    "src/core/host/command_workspace.zig": {
+      "root": "reirin",
+      "import": "core/host/command_workspace.zig"
+    },
+    "src/core/host/commands.zig": {
+      "root": "reirin",
+      "import": "core/host/commands.zig"
+    },
+    "src/core/host/session_host_tests.zig": {
+      "root": "reirin",
+      "import": "core/host/session_host_tests.zig"
+    },
+    "src/core/host/settings.zig": {
+      "root": "reirin",
+      "import": "core/host/settings.zig"
+    },
+    "src/core/host/skill_selection.zig": {
+      "root": "reirin",
+      "import": "core/host/skill_selection.zig"
+    },
+    "src/core/host/queries.zig": {
+      "root": "reirin",
+      "import": "core/host/queries.zig"
+    },
+    "src/core/host/background_projection.zig": {
+      "root": "reirin",
+      "import": "core/host/background_projection.zig"
+    },
+    "src/core/host/registry.zig": {
+      "root": "reirin",
+      "import": "core/host/registry.zig"
+    },
+    "src/core/host/interactions.zig": {
+      "root": "reirin",
+      "import": "core/host/interactions.zig"
+    },
+    "src/core/host/mcp_menu.zig": {
+      "root": "reirin",
+      "import": "core/host/mcp_menu.zig"
+    },
+    "src/core/host/conversation_history.zig": {
+      "root": "reirin",
+      "import": "core/host/conversation_history.zig"
+    },
+    "src/core/host/drafts.zig": {
+      "root": "reirin",
+      "import": "core/host/drafts.zig"
+    },
+    "src/core/host/product_parity_tests.zig": {
+      "root": "reirin",
+      "import": "core/host/product_parity_tests.zig"
+    },
+    "src/core/host/engine/tool_call_presentation.zig": {
+      "root": "reirin",
+      "import": "core/host/engine/tool_call_presentation.zig"
+    },
+    "src/core/host/restricted.zig": {
+      "root": "reirin",
+      "import": "core/host/restricted.zig"
+    },
+    "src/core/hosts/js_host_workspace.zig": {
+      "root": "reirin",
+      "import": "core/hosts/js_host_workspace.zig"
+    },
+    "src/core/hosts/native_keychain.zig": {
+      "root": "reirin",
+      "import": "core/hosts/native_keychain.zig"
+    },
+    "src/core/i18n/catalog.zig": {
+      "root": "reirin",
+      "import": "core/i18n/catalog.zig"
+    },
+    "src/core/i18n/i18n.zig": {
+      "root": "reirin",
+      "import": "core/i18n/i18n.zig"
+    },
+    "src/core/i18n/localized_text.zig": {
+      "root": "reirin",
+      "import": "core/i18n/localized_text.zig"
+    },
+    "src/core/images/image_attachments.zig": {
+      "root": "reirin",
+      "import": "core/images/image_attachments.zig"
+    },
+    "src/core/images/image_commands.zig": {
+      "root": "reirin",
+      "import": "core/images/image_commands.zig"
+    },
+    "src/core/images/image_data.zig": {
+      "root": "reirin",
+      "import": "core/images/image_data.zig"
+    },
+    "src/core/input/composer_deletion.zig": {
+      "root": "reirin",
+      "import": "core/input/composer_deletion.zig"
+    },
+    "src/core/input/composer_history.zig": {
+      "root": "reirin",
+      "import": "core/input/composer_history.zig"
+    },
+    "src/core/input/composer_insertion.zig": {
+      "root": "reirin",
+      "import": "core/input/composer_insertion.zig"
+    },
+    "src/core/input/composer_kill_ring.zig": {
+      "root": "reirin",
+      "import": "core/input/composer_kill_ring.zig"
+    },
+    "src/core/input/composer_line_continuation.zig": {
+      "root": "reirin",
+      "import": "core/input/composer_line_continuation.zig"
+    },
+    "src/core/input/composer_replacement.zig": {
+      "root": "reirin",
+      "import": "core/input/composer_replacement.zig"
+    },
+    "src/core/input/composer_skill_binding.zig": {
+      "root": "reirin",
+      "import": "core/input/composer_skill_binding.zig"
+    },
+    "src/core/input/composer_stash.zig": {
+      "root": "reirin",
+      "import": "core/input/composer_stash.zig"
+    },
+    "src/core/input/composer_text_replacement.zig": {
+      "root": "reirin",
+      "import": "core/input/composer_text_replacement.zig"
+    },
+    "src/core/input/composer_undo.zig": {
+      "root": "reirin",
+      "import": "core/input/composer_undo.zig"
+    },
+    "src/core/input/draft_merge.zig": {
+      "root": "reirin",
+      "import": "core/input/draft_merge.zig"
+    },
+    "src/core/input/edit_history.zig": {
+      "root": "reirin",
+      "import": "core/input/edit_history.zig"
+    },
+    "src/core/input/editor_state.zig": {
+      "root": "reirin",
+      "import": "core/input/editor_state.zig"
+    },
+    "src/core/input/file_completion_state.zig": {
+      "root": "reirin",
+      "import": "core/input/file_completion_state.zig"
+    },
+    "src/core/input/file_picker_path.zig": {
+      "root": "reirin",
+      "import": "core/input/file_picker_path.zig"
+    },
+    "src/core/input/gesture_state.zig": {
+      "root": "reirin",
+      "import": "core/input/gesture_state.zig"
+    },
+    "src/core/input/horizontal_navigation.zig": {
+      "root": "reirin",
+      "import": "core/input/horizontal_navigation.zig"
+    },
+    "src/core/input/kill_ring.zig": {
+      "root": "reirin",
+      "import": "core/input/kill_ring.zig"
+    },
+    "src/core/input/paste_framing.zig": {
+      "root": "reirin",
+      "import": "core/input/paste_framing.zig"
+    },
+    "src/core/input/pasted_blocks.zig": {
+      "root": "reirin",
+      "import": "core/input/pasted_blocks.zig"
+    },
+    "src/core/input/picker_state.zig": {
+      "root": "reirin",
+      "import": "core/input/picker_state.zig"
+    },
+    "src/core/input/registered_entities.zig": {
+      "root": "reirin",
+      "import": "core/input/registered_entities.zig"
+    },
+    "src/core/input/text_boundaries.zig": {
+      "root": "reirin",
+      "import": "core/input/text_boundaries.zig"
+    },
+    "src/core/input/text_scalar.zig": {
+      "root": "reirin",
+      "import": "core/input/text_scalar.zig"
+    },
+    "src/core/mcp/access_policy.zig": {
+      "root": "reirin",
+      "import": "core/mcp/access_policy.zig"
+    },
+    "src/core/mcp/catalog_freshness.zig": {
+      "root": "reirin",
+      "import": "core/mcp/catalog_freshness.zig"
+    },
+    "src/core/mcp/command_provider.zig": {
+      "root": "reirin",
+      "import": "core/mcp/command_provider.zig"
+    },
+    "src/core/mcp/connection_control.zig": {
+      "root": "reirin",
+      "import": "core/mcp/connection_control.zig"
+    },
+    "src/core/mcp/controlled_lock.zig": {
+      "root": "reirin",
+      "import": "core/mcp/controlled_lock.zig"
+    },
+    "src/core/mcp/docker_run.zig": {
+      "root": "reirin",
+      "import": "core/mcp/docker_run.zig"
+    },
+    "src/core/mcp/elicitation.zig": {
+      "root": "reirin",
+      "import": "core/mcp/elicitation.zig"
+    },
+    "src/core/mcp/elicitation_interaction.zig": {
+      "root": "reirin",
+      "import": "core/mcp/elicitation_interaction.zig"
+    },
+    "src/core/mcp/features/common.zig": {
+      "root": "reirin",
+      "import": "core/mcp/features/common.zig"
+    },
+    "src/core/mcp/features/completion.zig": {
+      "root": "reirin",
+      "import": "core/mcp/features/completion.zig"
+    },
+    "src/core/mcp/features/prompts.zig": {
+      "root": "reirin",
+      "import": "core/mcp/features/prompts.zig"
+    },
+    "src/core/mcp/features/resources.zig": {
+      "root": "reirin",
+      "import": "core/mcp/features/resources.zig"
+    },
+    "src/core/mcp/features/tools.zig": {
+      "root": "reirin",
+      "import": "core/mcp/features/tools.zig"
+    },
+    "src/core/mcp/health.zig": {
+      "root": "reirin",
+      "import": "core/mcp/health.zig"
+    },
+    "src/core/mcp/http_transport.zig": {
+      "root": "reirin",
+      "import": "core/mcp/http_transport.zig"
+    },
+    "src/core/mcp/json_number.zig": {
+      "root": "reirin",
+      "import": "core/mcp/json_number.zig"
+    },
+    "src/core/mcp/json_schema_pattern.zig": {
+      "root": "reirin",
+      "import": "core/mcp/json_schema_pattern.zig"
+    },
+    "src/core/mcp/json_schema_unicode_letter.zig": {
+      "root": "reirin",
+      "import": "core/mcp/json_schema_unicode_letter.zig"
+    },
+    "src/core/mcp/legacy_http_sse.zig": {
+      "root": "reirin",
+      "import": "core/mcp/legacy_http_sse.zig"
+    },
+    "src/core/mcp/legacy_streamable_http.zig": {
+      "root": "reirin",
+      "import": "core/mcp/legacy_streamable_http.zig"
+    },
+    "src/core/mcp/legacy_url_completion.zig": {
+      "root": "reirin",
+      "import": "core/mcp/legacy_url_completion.zig"
+    },
+    "src/core/mcp/mcp_auth.zig": {
+      "root": "reirin",
+      "import": "core/mcp/mcp_auth.zig"
+    },
+    "src/core/mcp/mcp_auth_store.zig": {
+      "root": "reirin",
+      "import": "core/mcp/mcp_auth_store.zig"
+    },
+    "src/core/mcp/mcp_contract.zig": {
+      "root": "reirin",
+      "import": "core/mcp/mcp_contract.zig"
+    },
+    "src/core/mcp/mcp_json.zig": {
+      "root": "reirin",
+      "import": "core/mcp/mcp_json.zig"
+    },
+    "src/core/mcp/mcp_runtime.zig": {
+      "root": "reirin",
+      "import": "core/mcp/mcp_runtime.zig"
+    },
+    "src/core/mcp/menu_state.zig": {
+      "root": "reirin",
+      "import": "core/mcp/menu_state.zig"
+    },
+    "src/core/mcp/model_catalog.zig": {
+      "root": "reirin",
+      "import": "core/mcp/model_catalog.zig"
+    },
+    "src/core/mcp/feature_result.zig": {
+      "root": "reirin",
+      "import": "core/mcp/feature_result.zig"
+    },
+    "src/core/mcp/resource_template.zig": {
+      "root": "reirin",
+      "import": "core/mcp/resource_template.zig"
+    },
+    "src/core/mcp/mrtr.zig": {
+      "root": "reirin",
+      "import": "core/mcp/mrtr.zig"
+    },
+    "src/core/mcp/project_config.zig": {
+      "root": "reirin",
+      "import": "core/mcp/project_config.zig"
+    },
+    "src/core/mcp/protocol_messages.zig": {
+      "root": "reirin",
+      "import": "core/mcp/protocol_messages.zig"
+    },
+    "src/core/mcp/protocol_negotiation.zig": {
+      "root": "reirin",
+      "import": "core/mcp/protocol_negotiation.zig"
+    },
+    "src/core/mcp/server_auth.zig": {
+      "root": "reirin",
+      "import": "core/mcp/server_auth.zig"
+    },
+    "src/core/mcp/server_lifetime.zig": {
+      "root": "reirin",
+      "import": "core/mcp/server_lifetime.zig"
+    },
+    "src/core/mcp/sse.zig": {
+      "root": "reirin",
+      "import": "core/mcp/sse.zig"
+    },
+    "src/core/mcp/startup_admission.zig": {
+      "root": "reirin",
+      "import": "core/mcp/startup_admission.zig"
+    },
+    "src/core/mcp/stdio_dispatcher.zig": {
+      "root": "reirin",
+      "import": "core/mcp/stdio_dispatcher.zig"
+    },
+    "src/core/mcp/streamable_http.zig": {
+      "root": "reirin",
+      "import": "core/mcp/streamable_http.zig"
+    },
+    "src/core/mcp/tool_names.zig": {
+      "root": "reirin",
+      "import": "core/mcp/tool_names.zig"
+    },
+    "src/core/mcp/tool_result.zig": {
+      "root": "reirin",
+      "import": "core/mcp/tool_result.zig"
+    },
+    "src/core/mcp/tool_subscription.zig": {
+      "root": "reirin",
+      "import": "core/mcp/tool_subscription.zig"
+    },
+    "src/core/modes/mode_registry.zig": {
+      "root": "reirin",
+      "import": "core/modes/mode_registry.zig"
+    },
+    "src/core/mods/registry.zig": {
+      "root": "reirin",
+      "import": "core/mods/registry.zig"
+    },
+    "src/core/notifications/sound.zig": {
+      "root": "reirin",
+      "import": "core/notifications/sound.zig"
+    },
+    "src/core/output/activity_runtime.zig": {
+      "root": "reirin",
+      "import": "core/output/activity_runtime.zig"
+    },
+    "src/core/output/activity_status.zig": {
+      "root": "reirin",
+      "import": "core/output/activity_status.zig"
+    },
+    "src/core/output/compaction_activity.zig": {
+      "root": "reirin",
+      "import": "core/output/compaction_activity.zig"
+    },
+    "src/core/output/diff.zig": {
+      "root": "reirin",
+      "import": "core/output/diff.zig"
+    },
+    "src/core/output/full_transcript_page.zig": {
+      "root": "reirin",
+      "import": "core/output/full_transcript_page.zig"
+    },
+    "src/core/output/label_rows.zig": {
+      "root": "reirin",
+      "import": "core/output/label_rows.zig"
+    },
+    "src/core/output/output_contracts.zig": {
+      "root": "reirin",
+      "import": "core/output/output_contracts.zig"
+    },
+    "src/core/output/transcript_presentation.zig": {
+      "root": "reirin",
+      "import": "core/output/transcript_presentation.zig"
+    },
+    "src/core/output/transcript_release.zig": {
+      "root": "reirin",
+      "import": "core/output/transcript_release.zig"
+    },
+    "src/core/output/worker_status.zig": {
+      "root": "reirin",
+      "import": "core/output/worker_status.zig"
+    },
+    "src/core/permissions/approval_amendment.zig": {
+      "root": "reirin",
+      "import": "core/permissions/approval_amendment.zig"
+    },
+    "src/core/permissions/approval_decision.zig": {
+      "root": "reirin",
+      "import": "core/permissions/approval_decision.zig"
+    },
+    "src/core/permissions/approval_prompt.zig": {
+      "root": "reirin",
+      "import": "core/permissions/approval_prompt.zig"
+    },
+    "src/core/permissions/auto_classifier.zig": {
+      "root": "reirin",
+      "import": "core/permissions/auto_classifier.zig"
+    },
+    "src/core/permissions/auto_classifier_context.zig": {
+      "root": "reirin",
+      "import": "core/permissions/auto_classifier_context.zig"
+    },
+    "src/core/permissions/command_admission.zig": {
+      "root": "reirin",
+      "import": "core/permissions/command_admission.zig"
+    },
+    "src/core/permissions/direct_command.zig": {
+      "root": "reirin",
+      "import": "core/permissions/direct_command.zig"
+    },
+    "src/core/permissions/permission_gate.zig": {
+      "root": "reirin",
+      "import": "core/permissions/permission_gate.zig"
+    },
+    "src/core/permissions/permission_request.zig": {
+      "root": "reirin",
+      "import": "core/permissions/permission_request.zig"
+    },
+    "src/core/permissions/permissions.zig": {
+      "root": "reirin",
+      "import": "core/permissions/permissions.zig"
+    },
+    "src/core/permissions/session_permission_state.zig": {
+      "root": "reirin",
+      "import": "core/permissions/session_permission_state.zig"
+    },
+    "src/core/progress/forecast.zig": {
+      "root": "reirin",
+      "import": "core/progress/forecast.zig"
+    },
+    "src/core/progress/intent_planner.zig": {
+      "root": "reirin",
+      "import": "core/progress/intent_planner.zig"
+    },
+    "src/core/progress/plan_dag.zig": {
+      "root": "reirin",
+      "import": "core/progress/plan_dag.zig"
+    },
+    "src/core/progress/progress_graph.zig": {
+      "root": "reirin",
+      "import": "core/progress/progress_graph.zig"
+    },
+    "src/core/progress/prompt_completer.zig": {
+      "root": "reirin",
+      "import": "core/progress/prompt_completer.zig"
+    },
+    "src/core/prompt_correction.zig": {
+      "root": "reirin",
+      "import": "core/prompt_correction.zig"
+    },
+    "src/core/providers/gateway_provider.zig": {
+      "root": "reirin",
+      "import": "core/providers/gateway_provider.zig"
+    },
+    "src/core/providers/model_catalog.zig": {
+      "root": "reirin",
+      "import": "core/providers/model_catalog.zig"
+    },
+    "src/core/providers/models_dev.zig": {
+      "root": "reirin",
+      "import": "core/providers/models_dev.zig"
+    },
+    "src/core/providers/provider_models_cache.zig": {
+      "root": "reirin",
+      "import": "core/providers/provider_models_cache.zig"
+    },
+    "src/core/providers/provider_set.zig": {
+      "root": "reirin",
+      "import": "core/providers/provider_set.zig"
+    },
+    "src/core/session/artifact_digest.zig": {
+      "root": "reirin",
+      "import": "core/session/artifact_digest.zig"
+    },
+    "src/core/session/background_turn_store.zig": {
+      "root": "reirin",
+      "import": "core/session/background_turn_store.zig"
+    },
+    "src/core/session/command_replay_store.zig": {
+      "root": "reirin",
+      "import": "core/session/command_replay_store.zig"
+    },
+    "src/core/session/generation_fact_codec.zig": {
+      "root": "reirin",
+      "import": "core/session/generation_fact_codec.zig"
+    },
+    "src/core/session/history_snapshot.zig": {
+      "root": "reirin",
+      "import": "core/session/history_snapshot.zig"
+    },
+    "src/core/session/profile_usage_runtime.zig": {
+      "root": "reirin",
+      "import": "core/session/profile_usage_runtime.zig"
+    },
+    "src/core/session/profile_usage_store.zig": {
+      "root": "reirin",
+      "import": "core/session/profile_usage_store.zig"
+    },
+    "src/core/session/prompt_history_store.zig": {
+      "root": "reirin",
+      "import": "core/session/prompt_history_store.zig"
+    },
+    "src/core/session/result_store.zig": {
+      "root": "reirin",
+      "import": "core/session/result_store.zig"
+    },
+    "src/core/session/session.zig": {
+      "root": "reirin",
+      "import": "core/session/session.zig"
+    },
+    "src/core/session/session_authority.zig": {
+      "root": "reirin",
+      "import": "core/session/session_authority.zig"
+    },
+    "src/core/session/session_catalog_cache.zig": {
+      "root": "reirin",
+      "import": "core/session/session_catalog_cache.zig"
+    },
+    "src/core/session/session_checkpoint_provenance.zig": {
+      "root": "reirin",
+      "import": "core/session/session_checkpoint_provenance.zig"
+    },
+    "src/core/session/session_child_store.zig": {
+      "root": "reirin",
+      "import": "core/session/session_child_store.zig"
+    },
+    "src/core/session/session_codec.zig": {
+      "root": "reirin",
+      "import": "core/session/session_codec.zig"
+    },
+    "src/core/session/session_discovery.zig": {
+      "root": "reirin",
+      "import": "core/session/session_discovery.zig"
+    },
+    "src/core/session/session_display_metadata.zig": {
+      "root": "reirin",
+      "import": "core/session/session_display_metadata.zig"
+    },
+    "src/core/session/session_event.zig": {
+      "root": "reirin",
+      "import": "core/session/session_event.zig"
+    },
+    "src/core/session/session_layout.zig": {
+      "root": "reirin",
+      "import": "core/session/session_layout.zig"
+    },
+    "src/core/session/session_log.zig": {
+      "root": "reirin",
+      "import": "core/session/session_log.zig"
+    },
+    "src/core/session/session_navigation.zig": {
+      "root": "reirin",
+      "import": "core/session/session_navigation.zig"
+    },
+    "src/core/session/session_replay.zig": {
+      "root": "reirin",
+      "import": "core/session/session_replay.zig"
+    },
+    "src/core/session/session_store.zig": {
+      "root": "reirin",
+      "import": "core/session/session_store.zig"
+    },
+    "src/core/session/session_summary_codec.zig": {
+      "root": "reirin",
+      "import": "core/session/session_summary_codec.zig"
+    },
+    "src/core/session/session_title_generation.zig": {
+      "root": "reirin",
+      "import": "core/session/session_title_generation.zig"
+    },
+    "src/core/session/session_tree.zig": {
+      "root": "reirin",
+      "import": "core/session/session_tree.zig"
+    },
+    "src/core/session/session_usage.zig": {
+      "root": "reirin",
+      "import": "core/session/session_usage.zig"
+    },
+    "src/core/session/session_usage_sidecar.zig": {
+      "root": "reirin",
+      "import": "core/session/session_usage_sidecar.zig"
+    },
+    "src/core/session/session_user_meta.zig": {
+      "root": "reirin",
+      "import": "core/session/session_user_meta.zig"
+    },
+    "src/core/session/usage_menu.zig": {
+      "root": "reirin",
+      "import": "core/session/usage_menu.zig"
+    },
+    "src/core/session/usage_recovery.zig": {
+      "root": "reirin",
+      "import": "core/session/usage_recovery.zig"
+    },
+    "src/core/session/usage_report.zig": {
+      "root": "reirin",
+      "import": "core/session/usage_report.zig"
+    },
+    "src/core/session/web_fetch_artifacts.zig": {
+      "root": "reirin",
+      "import": "core/session/web_fetch_artifacts.zig"
+    },
+    "src/core/shared/conversation_pins.zig": {
+      "root": "reirin",
+      "import": "core/shared/conversation_pins.zig"
+    },
+    "src/core/shared/darwin_process_spawn.zig": {
+      "root": "reirin",
+      "import": "core/shared/darwin_process_spawn.zig"
+    },
+    "src/core/shared/display_width.zig": {
+      "root": "reirin",
+      "import": "core/shared/display_width.zig"
+    },
+    "src/core/shared/entity_spans.zig": {
+      "root": "reirin",
+      "import": "core/shared/entity_spans.zig"
+    },
+    "src/core/shared/gateway_error_format.zig": {
+      "root": "reirin",
+      "import": "core/shared/gateway_error_format.zig"
+    },
+    "src/core/shared/http_proxy.zig": {
+      "root": "http_proxy",
+      "import": null
+    },
+    "src/core/shared/http_proxy_client.zig": {
+      "root": "http_proxy",
+      "import": "http_proxy_client.zig"
+    },
+    "src/core/shared/tls_client.zig": {
+      "root": "http_proxy",
+      "import": "tls_client.zig"
+    },
+    "src/core/shared/tcp_connect.zig": {
+      "root": "http_proxy",
+      "import": "tcp_connect.zig"
+    },
+    "src/core/shared/io.zig": {
+      "root": "reirin",
+      "import": "core/shared/io.zig"
+    },
+    "src/core/shared/json_comparison.zig": {
+      "root": "reirin",
+      "import": "core/shared/json_comparison.zig"
+    },
+    "src/core/shared/language_script.zig": {
+      "root": "reirin",
+      "import": "core/shared/language_script.zig"
+    },
+    "src/core/shared/lexical_relevance.zig": {
+      "root": "reirin",
+      "import": "core/shared/lexical_relevance.zig"
+    },
+    "src/core/shared/line_break.zig": {
+      "root": "reirin",
+      "import": "core/shared/line_break.zig"
+    },
+    "src/core/shared/list_window.zig": {
+      "root": "reirin",
+      "import": "core/shared/list_window.zig"
+    },
+    "src/core/shared/model_context_encoding.zig": {
+      "root": "reirin",
+      "import": "core/shared/model_context_encoding.zig"
+    },
+    "src/core/shared/self_exe.zig": {
+      "root": "reirin",
+      "import": "core/shared/self_exe.zig"
+    },
+    "src/core/shared/sort_utils.zig": {
+      "root": "reirin",
+      "import": "core/shared/sort_utils.zig"
+    },
+    "src/core/shared/text_utils.zig": {
+      "root": "reirin",
+      "import": "core/shared/text_utils.zig"
+    },
+    "src/core/shared/theme.zig": {
+      "root": "reirin",
+      "import": "core/shared/theme.zig"
+    },
+    "src/core/shared/types.zig": {
+      "root": "reirin",
+      "import": "core/shared/types.zig"
+    },
+    "src/core/shared/ui_wake.zig": {
+      "root": "reirin",
+      "import": "core/shared/ui_wake.zig"
+    },
+    "src/core/shell_command/command_classification.zig": {
+      "root": "reirin",
+      "import": "core/shell_command/command_classification.zig"
+    },
+    "src/core/shell_command/command_effect.zig": {
+      "root": "reirin",
+      "import": "core/shell_command/command_effect.zig"
+    },
+    "src/core/shell_command/command_lex.zig": {
+      "root": "reirin",
+      "import": "core/shell_command/command_lex.zig"
+    },
+    "src/core/skills/skill_contract.zig": {
+      "root": "reirin",
+      "import": "core/skills/skill_contract.zig"
+    },
+    "src/core/skills/skill_invocation.zig": {
+      "root": "reirin",
+      "import": "core/skills/skill_invocation.zig"
+    },
+    "src/core/skills/skill_presentation.zig": {
+      "root": "reirin",
+      "import": "core/skills/skill_presentation.zig"
+    },
+    "src/core/skills/skill_runtime.zig": {
+      "root": "reirin",
+      "import": "core/skills/skill_runtime.zig"
+    },
+    "src/core/slash_commands/command_router.zig": {
+      "root": "reirin",
+      "import": "core/slash_commands/command_router.zig"
+    },
+    "src/core/slash_commands/command_specs.zig": {
+      "root": "reirin",
+      "import": "core/slash_commands/command_specs.zig"
+    },
+    "src/core/snapcompact/normalize.zig": {
+      "root": "reirin",
+      "import": "core/snapcompact/normalize.zig"
+    },
+    "src/core/snapcompact/snapcompact.zig": {
+      "root": "reirin",
+      "import": "core/snapcompact/snapcompact.zig"
+    },
+    "src/core/snapcompact/unifont.zig": {
+      "root": "reirin",
+      "import": "core/snapcompact/unifont.zig"
+    },
+    "src/core/sqlite/btree.zig": {
+      "root": "reirin",
+      "import": "core/sqlite/btree.zig"
+    },
+    "src/core/sqlite/format.zig": {
+      "root": "reirin",
+      "import": "core/sqlite/format.zig"
+    },
+    "src/core/sqlite/reader.zig": {
+      "root": "reirin",
+      "import": "core/sqlite/reader.zig"
+    },
+    "src/core/sqlite/schema.zig": {
+      "root": "reirin",
+      "import": "core/sqlite/schema.zig"
+    },
+    "src/core/sqlite/wal.zig": {
+      "root": "reirin",
+      "import": "core/sqlite/wal.zig"
+    },
+    "src/core/subagent/agent_adapter.zig": {
+      "root": "reirin",
+      "import": "core/subagent/agent_adapter.zig"
+    },
+    "src/core/subagent/authority.zig": {
+      "root": "reirin",
+      "import": "core/subagent/authority.zig"
+    },
+    "src/core/subagent/child_state.zig": {
+      "root": "reirin",
+      "import": "core/subagent/child_state.zig"
+    },
+    "src/core/subagent/detail_view.zig": {
+      "root": "reirin",
+      "import": "core/subagent/detail_view.zig"
+    },
+    "src/core/subagent/execution.zig": {
+      "root": "reirin",
+      "import": "core/subagent/execution.zig"
+    },
+    "src/core/subagent/live_metrics.zig": {
+      "root": "reirin",
+      "import": "core/subagent/live_metrics.zig"
+    },
+    "src/core/subagent/managed_owner.zig": {
+      "root": "reirin",
+      "import": "core/subagent/managed_owner.zig"
+    },
+    "src/core/subagent/model_contract.zig": {
+      "root": "reirin",
+      "import": "core/subagent/model_contract.zig"
+    },
+    "src/core/subagent/resource_contract.zig": {
+      "root": "reirin",
+      "import": "core/subagent/resource_contract.zig"
+    },
+    "src/core/subagent/resume_admission.zig": {
+      "root": "reirin",
+      "import": "core/subagent/resume_admission.zig"
+    },
+    "src/core/subagent/snapshot_store.zig": {
+      "root": "reirin",
+      "import": "core/subagent/snapshot_store.zig"
+    },
+    "src/core/subagent/tool_host.zig": {
+      "root": "reirin",
+      "import": "core/subagent/tool_host.zig"
+    },
+    "src/core/telemetry/consent.zig": {
+      "root": "reirin",
+      "import": "core/telemetry/consent.zig"
+    },
+    "src/core/telemetry/context.zig": {
+      "root": "reirin",
+      "import": "core/telemetry/context.zig"
+    },
+    "src/core/telemetry/crash.zig": {
+      "root": "reirin",
+      "import": "core/telemetry/crash.zig"
+    },
+    "src/core/telemetry/log.zig": {
+      "root": "reirin",
+      "import": "core/telemetry/log.zig"
+    },
+    "src/core/telemetry/metrics.zig": {
+      "root": "reirin",
+      "import": "core/telemetry/metrics.zig"
+    },
+    "src/core/telemetry/otlp.zig": {
+      "root": "reirin",
+      "import": "core/telemetry/otlp.zig"
+    },
+    "src/core/telemetry/sink_local.zig": {
+      "root": "reirin",
+      "import": "core/telemetry/sink_local.zig"
+    },
+    "src/core/telemetry/span.zig": {
+      "root": "reirin",
+      "import": "core/telemetry/span.zig"
+    },
+    "src/core/telemetry/telemetry.zig": {
+      "root": "reirin",
+      "import": "core/telemetry/telemetry.zig"
+    },
+    "src/core/terminal/client.zig": {
+      "root": "reirin",
+      "import": "core/terminal/client.zig"
+    },
+    "src/core/terminal/contracts.zig": {
+      "root": "reirin",
+      "import": "core/terminal/contracts.zig"
+    },
+    "src/core/terminal/engine.zig": {
+      "root": "reirin",
+      "import": "core/terminal/engine.zig"
+    },
+    "src/core/terminal/host.zig": {
+      "root": "reirin",
+      "import": "core/terminal/host.zig"
+    },
+    "src/core/terminal/host_policy.zig": {
+      "root": "reirin",
+      "import": "core/terminal/host_policy.zig"
+    },
+    "src/core/terminal/managed_observer.zig": {
+      "root": "reirin",
+      "import": "core/terminal/managed_observer.zig"
+    },
+    "src/core/terminal/native_session.zig": {
+      "root": "reirin",
+      "import": "core/terminal/native_session.zig"
+    },
+    "src/core/terminal/operation.zig": {
+      "root": "reirin",
+      "import": "core/terminal/operation.zig"
+    },
+    "src/core/terminal/protocol.zig": {
+      "root": "reirin",
+      "import": "core/terminal/protocol.zig"
+    },
+    "src/core/terminal/recovery.zig": {
+      "root": "reirin",
+      "import": "core/terminal/recovery.zig"
+    },
+    "src/core/terminal/shell_resolver.zig": {
+      "root": "reirin",
+      "import": "core/terminal/shell_resolver.zig"
+    },
+    "src/core/terminal/store.zig": {
+      "root": "reirin",
+      "import": "core/terminal/store.zig"
+    },
+    "src/core/terminal/tmux_session.zig": {
+      "root": "reirin",
+      "import": "core/terminal/tmux_session.zig"
+    },
+    "src/core/terminal/ui_projection.zig": {
+      "root": "reirin",
+      "import": "core/terminal/ui_projection.zig"
+    },
+    "src/core/tooling/capability_retrieval.zig": {
+      "root": "reirin",
+      "import": "core/tooling/capability_retrieval.zig"
+    },
+    "src/core/tooling/captured_command.zig": {
+      "root": "reirin",
+      "import": "core/tooling/captured_command.zig"
+    },
+    "src/core/tooling/command_output_content.zig": {
+      "root": "reirin",
+      "import": "core/tooling/command_output_content.zig"
+    },
+    "src/core/tooling/command_policy.zig": {
+      "root": "reirin",
+      "import": "core/tooling/command_policy.zig"
+    },
+    "src/core/tooling/committed_files.zig": {
+      "root": "reirin",
+      "import": "core/tooling/committed_files.zig"
+    },
+    "src/core/tooling/file_mutation.zig": {
+      "root": "reirin",
+      "import": "core/tooling/file_mutation.zig"
+    },
+    "src/core/tooling/file_mutation_contract.zig": {
+      "root": "reirin",
+      "import": "core/tooling/file_mutation_contract.zig"
+    },
+    "src/core/tooling/file_mutation_execution.zig": {
+      "root": "reirin",
+      "import": "core/tooling/file_mutation_execution.zig"
+    },
+    "src/core/tooling/host_tool_runtime.zig": {
+      "root": "reirin",
+      "import": "core/tooling/host_tool_runtime.zig"
+    },
+    "src/core/tooling/model_request_budget.zig": {
+      "root": "reirin",
+      "import": "core/tooling/model_request_budget.zig"
+    },
+    "src/core/tooling/model_tool_schema.zig": {
+      "root": "reirin",
+      "import": "core/tooling/model_tool_schema.zig"
+    },
+    "src/core/tooling/tool_admission.zig": {
+      "root": "reirin",
+      "import": "core/tooling/tool_admission.zig"
+    },
+    "src/core/tooling/tool_args.zig": {
+      "root": "reirin",
+      "import": "core/tooling/tool_args.zig"
+    },
+    "src/core/tooling/tool_dispatch.zig": {
+      "root": "reirin",
+      "import": "core/tooling/tool_dispatch.zig"
+    },
+    "src/core/tooling/tool_mcp_feature_dispatch.zig": {
+      "root": "reirin",
+      "import": "core/tooling/tool_mcp_feature_dispatch.zig"
+    },
+    "src/core/tooling/tool_mcp_registry.zig": {
+      "root": "reirin",
+      "import": "core/tooling/tool_mcp_registry.zig"
+    },
+    "src/core/tooling/tool_presentation.zig": {
+      "root": "reirin",
+      "import": "core/tooling/tool_presentation.zig"
+    },
+    "src/core/tooling/tool_projection.zig": {
+      "root": "reirin",
+      "import": "core/tooling/tool_projection.zig"
+    },
+    "src/core/tooling/tool_result_display.zig": {
+      "root": "reirin",
+      "import": "core/tooling/tool_result_display.zig"
+    },
+    "src/core/tooling/tool_result_errors.zig": {
+      "root": "reirin",
+      "import": "core/tooling/tool_result_errors.zig"
+    },
+    "src/core/tooling/tool_result_limits.zig": {
+      "root": "reirin",
+      "import": "core/tooling/tool_result_limits.zig"
+    },
+    "src/core/tooling/tool_runtime.zig": {
+      "root": "reirin",
+      "import": "core/tooling/tool_runtime.zig"
+    },
+    "src/core/tooling/web_fetch_runtime.zig": {
+      "root": "reirin",
+      "import": "core/tooling/web_fetch_runtime.zig"
+    },
+    "src/core/tooling/web_search_policy.zig": {
+      "root": "reirin",
+      "import": "core/tooling/web_search_policy.zig"
+    },
+    "src/core/tooling/web_search_runtime.zig": {
+      "root": "reirin",
+      "import": "core/tooling/web_search_runtime.zig"
+    },
+    "src/core/update/archive.zig": {
+      "root": "reirin",
+      "import": "core/update/archive.zig"
+    },
+    "src/core/update/replace.zig": {
+      "root": "reirin",
+      "import": "core/update/replace.zig"
+    },
+    "src/core/update/update.zig": {
+      "root": "reirin",
+      "import": "core/update/update.zig"
+    },
+    "src/core/visual/inline_stream.zig": {
+      "root": "reirin",
+      "import": "core/visual/inline_stream.zig"
+    },
+    "src/core/visual/math.zig": {
+      "root": "reirin",
+      "import": "core/visual/math.zig"
+    },
+    "src/core/visual/raster.zig": {
+      "root": "reirin",
+      "import": "core/visual/raster.zig"
+    },
+    "src/core/visual/root.zig": {
+      "root": "reirin",
+      "import": "core/visual/root.zig"
+    },
+    "src/core/whiteboard/asr.zig": {
+      "root": "reirin",
+      "import": "core/whiteboard/asr.zig"
+    },
+    "src/core/whiteboard/codraw.zig": {
+      "root": "reirin",
+      "import": "core/whiteboard/codraw.zig"
+    },
+    "src/core/whiteboard/raster.zig": {
+      "root": "reirin",
+      "import": "core/whiteboard/raster.zig"
+    },
+    "src/core/whiteboard/root.zig": {
+      "root": "reirin",
+      "import": "core/whiteboard/root.zig"
+    },
+    "src/core/whiteboard/state.zig": {
+      "root": "reirin",
+      "import": "core/whiteboard/state.zig"
+    },
+    "src/core/visual/sandbox.zig": {
+      "root": "reirin",
+      "import": "core/visual/sandbox.zig"
+    },
+    "src/core/visual/schema.zig": {
+      "root": "reirin",
+      "import": "core/visual/schema.zig"
+    },
+    "src/core/visual/snapshot.zig": {
+      "root": "reirin",
+      "import": "core/visual/snapshot.zig"
+    },
+    "src/core/visual/store.zig": {
+      "root": "reirin",
+      "import": "core/visual/store.zig"
+    },
+    "src/core/visual/stream_parser.zig": {
+      "root": "reirin",
+      "import": "core/visual/stream_parser.zig"
+    },
+    "src/core/visual/svg.zig": {
+      "root": "reirin",
+      "import": "core/visual/svg.zig"
+    },
+    "src/core/workspace/change_tracker.zig": {
+      "root": "reirin",
+      "import": "core/workspace/change_tracker.zig"
+    },
+    "src/core/workspace/checkpoint_policy.zig": {
+      "root": "reirin",
+      "import": "core/workspace/checkpoint_policy.zig"
+    },
+    "src/core/workspace/context_contract.zig": {
+      "root": "reirin",
+      "import": "core/workspace/context_contract.zig"
+    },
+    "src/core/workspace/current_branch.zig": {
+      "root": "reirin",
+      "import": "core/workspace/current_branch.zig"
+    },
+    "src/core/workspace/diagnostics.zig": {
+      "root": "reirin",
+      "import": "core/workspace/diagnostics.zig"
+    },
+    "src/core/workspace/directory_completion_job.zig": {
+      "root": "reirin",
+      "import": "core/workspace/directory_completion_job.zig"
+    },
+    "src/core/workspace/file_index.zig": {
+      "root": "reirin",
+      "import": "core/workspace/file_index.zig"
+    },
+    "src/core/workspace/file_index_cache.zig": {
+      "root": "reirin",
+      "import": "core/workspace/file_index_cache.zig"
+    },
+    "src/core/workspace/glob_pattern.zig": {
+      "root": "reirin",
+      "import": "core/workspace/glob_pattern.zig"
+    },
+    "src/core/workspace/grep_search.zig": {
+      "root": "reirin",
+      "import": "core/workspace/grep_search.zig"
+    },
+    "src/core/workspace/ignore_files.zig": {
+      "root": "reirin",
+      "import": "core/workspace/ignore_files.zig"
+    },
+    "src/core/workspace/path_completion.zig": {
+      "root": "reirin",
+      "import": "core/workspace/path_completion.zig"
+    },
+    "src/core/workspace/pathing.zig": {
+      "root": "reirin",
+      "import": "core/workspace/pathing.zig"
+    },
+    "src/core/workspace/record_tape.zig": {
+      "root": "reirin",
+      "import": "core/workspace/record_tape.zig"
+    },
+    "src/core/workspace/statusline_identity.zig": {
+      "root": "reirin",
+      "import": "core/workspace/statusline_identity.zig"
+    },
+    "src/core/workspace/timing_report.zig": {
+      "root": "reirin",
+      "import": "core/workspace/timing_report.zig"
+    },
+    "src/core/workspace/trace_report.zig": {
+      "root": "reirin",
+      "import": "core/workspace/trace_report.zig"
+    },
+    "src/core/workspace/unicode_simple_fold.zig": {
+      "root": "reirin",
+      "import": "core/workspace/unicode_simple_fold.zig"
+    },
+    "src/core/workspace/workspace_access.zig": {
+      "root": "reirin",
+      "import": "core/workspace/workspace_access.zig"
+    },
+    "src/core/workspace/workspace_checkpoints.zig": {
+      "root": "reirin",
+      "import": "core/workspace/workspace_checkpoints.zig"
+    },
+    "src/core/workspace/workspace_commands.zig": {
+      "root": "reirin",
+      "import": "core/workspace/workspace_commands.zig"
+    },
+    "src/core/workspace/workspace_coordination.zig": {
+      "root": "reirin",
+      "import": "core/workspace/workspace_coordination.zig"
+    },
+    "src/core/workspace/workspace_files.zig": {
+      "root": "reirin",
+      "import": "core/workspace/workspace_files.zig"
+    },
+    "src/main.zig": {
+      "root": "reirin",
+      "import": null
+    },
+    "src/napi_fetch_state.zig": {
+      "root": "reirin",
+      "import": "napi_fetch_state.zig"
+    },
+    "src/providers/anthropic_adapter.zig": {
+      "root": "reirin",
+      "import": "providers/anthropic_adapter.zig"
+    },
+    "src/providers/anthropic_protocol.zig": {
+      "root": "reirin",
+      "import": "providers/anthropic_protocol.zig"
+    },
+    "src/providers/chat_completions.zig": {
+      "root": "reirin",
+      "import": "providers/chat_completions.zig"
+    },
+    "src/providers/chat_completions_protocol.zig": {
+      "root": "reirin",
+      "import": "providers/chat_completions_protocol.zig"
+    },
+    "src/providers/client.zig": {
+      "root": "reirin",
+      "import": "providers/client.zig"
+    },
+    "src/providers/configured_http.zig": {
+      "root": "reirin",
+      "import": "providers/configured_http.zig"
+    },
+    "src/providers/configured_search.zig": {
+      "root": "reirin",
+      "import": "providers/configured_search.zig"
+    },
+    "src/providers/host_stream_provider.zig": {
+      "root": "reirin",
+      "import": "providers/host_stream_provider.zig"
+    },
+    "src/providers/responses_adapter.zig": {
+      "root": "reirin",
+      "import": "providers/responses_adapter.zig"
+    },
+    "src/providers/responses_protocol.zig": {
+      "root": "reirin",
+      "import": "providers/responses_protocol.zig"
+    },
+    "src/providers/review_history.zig": {
+      "root": "reirin",
+      "import": "providers/review_history.zig"
+    },
+    "src/providers/sse.zig": {
+      "root": "reirin",
+      "import": "providers/sse.zig"
+    },
+    "src/providers/tool_call_ids.zig": {
+      "root": "reirin",
+      "import": "providers/tool_call_ids.zig"
+    },
+    "src/test_tier.zig": {
+      "root": "test_tier",
+      "import": null
+    },
+    "src/tools/agent/ask_user_question.zig": {
+      "root": "reirin",
+      "import": "tools/agent/ask_user_question.zig"
+    },
+    "src/tools/agent/finish.zig": {
+      "root": "reirin",
+      "import": "tools/agent/finish.zig"
+    },
+    "src/tools/agent/subagent.zig": {
+      "root": "reirin",
+      "import": "tools/agent/subagent.zig"
+    },
+    "src/tools/agent/visual.zig": {
+      "root": "reirin",
+      "import": "tools/agent/visual.zig"
+    },
+    "src/tools/capabilities/find_tool.zig": {
+      "root": "reirin",
+      "import": "tools/capabilities/find_tool.zig"
+    },
+    "src/tools/computer/desktop.zig": {
+      "root": "reirin",
+      "import": "tools/computer/desktop.zig"
+    },
+    "src/tools/filesystem/edit_file.zig": {
+      "root": "reirin",
+      "import": "tools/filesystem/edit_file.zig"
+    },
+    "src/tools/filesystem/glob_files.zig": {
+      "root": "reirin",
+      "import": "tools/filesystem/glob_files.zig"
+    },
+    "src/tools/filesystem/grep_files.zig": {
+      "root": "reirin",
+      "import": "tools/filesystem/grep_files.zig"
+    },
+    "src/tools/filesystem/read_file.zig": {
+      "root": "reirin",
+      "import": "tools/filesystem/read_file.zig"
+    },
+    "src/tools/filesystem/write_file.zig": {
+      "root": "reirin",
+      "import": "tools/filesystem/write_file.zig"
+    },
+    "src/tools/session/read_tool_result.zig": {
+      "root": "reirin",
+      "import": "tools/session/read_tool_result.zig"
+    },
+    "src/tools/shell/browser_shell.zig": {
+      "root": "reirin",
+      "import": "tools/shell/browser_shell.zig"
+    },
+    "src/tools/shell/process_provider.zig": {
+      "root": "reirin",
+      "import": "tools/shell/process_provider.zig"
+    },
+    "src/tools/shell/shell.zig": {
+      "root": "reirin",
+      "import": "tools/shell/shell.zig"
+    },
+    "src/tools/skills/install_skill.zig": {
+      "root": "reirin",
+      "import": "tools/skills/install_skill.zig"
+    },
+    "src/tools/skills/skill.zig": {
+      "root": "reirin",
+      "import": "tools/skills/skill.zig"
+    },
+    "src/tools/skills/skill_search.zig": {
+      "root": "reirin",
+      "import": "tools/skills/skill_search.zig"
+    },
+    "src/tools/web/content.zig": {
+      "root": "reirin",
+      "import": "tools/web/content.zig"
+    },
+    "src/tools/web/fetch.zig": {
+      "root": "reirin",
+      "import": "tools/web/fetch.zig"
+    },
+    "src/tools/web/html_to_markdown.zig": {
+      "root": "reirin",
+      "import": "tools/web/html_to_markdown.zig"
+    },
+    "src/tools/web/http_fetch.zig": {
+      "root": "reirin",
+      "import": "tools/web/http_fetch.zig"
+    },
+    "src/tools/web/search.zig": {
+      "root": "reirin",
+      "import": "tools/web/search.zig"
+    },
+    "src/tools/web/search_args.zig": {
+      "root": "reirin",
+      "import": "tools/web/search_args.zig"
+    },
+    "src/tools/web/url_policy.zig": {
+      "root": "reirin",
+      "import": "tools/web/url_policy.zig"
+    },
+    "src/ui/approval_screen.zig": {
+      "root": "reirin",
+      "import": "ui/approval_screen.zig"
+    },
+    "src/ui/ask_presentation.zig": {
+      "root": "reirin",
+      "import": "ui/ask_presentation.zig"
+    },
+    "src/ui/assistant/pacer.zig": {
+      "root": "reirin",
+      "import": "ui/assistant/pacer.zig"
+    },
+    "src/ui/assistant/user_message_card.zig": {
+      "root": "reirin",
+      "import": "ui/assistant/user_message_card.zig"
+    },
+    "src/ui/crew/pixel.zig": {
+      "root": "reirin",
+      "import": "ui/crew/pixel.zig"
+    },
+    "src/ui/crew/world.zig": {
+      "root": "reirin",
+      "import": "ui/crew/world.zig"
+    },
+    "src/ui/crew_view_tests.zig": {
+      "root": "reirin",
+      "import": "ui/crew_view_tests.zig"
+    },
+    "src/ui/daemon_catalog_mcp_skills.zig": {
+      "root": "reirin",
+      "import": "ui/daemon_catalog_mcp_skills.zig"
+    },
+    "src/ui/daemon_catalog_provider.zig": {
+      "root": "reirin",
+      "import": "ui/daemon_catalog_provider.zig"
+    },
+    "src/ui/daemon_catalog_sessions.zig": {
+      "root": "reirin",
+      "import": "ui/daemon_catalog_sessions.zig"
+    },
+    "src/ui/daemon_catalog_settings.zig": {
+      "root": "reirin",
+      "import": "ui/daemon_catalog_settings.zig"
+    },
+    "src/ui/daemon_catalog_usage.zig": {
+      "root": "reirin",
+      "import": "ui/daemon_catalog_usage.zig"
+    },
+    "src/ui/daemon_catalog_workspace.zig": {
+      "root": "reirin",
+      "import": "ui/daemon_catalog_workspace.zig"
+    },
+    "src/ui/daemon_catalogs.zig": {
+      "root": "reirin",
+      "import": "ui/daemon_catalogs.zig"
+    },
+    "src/ui/daemon_input.zig": {
+      "root": "reirin",
+      "import": "ui/daemon_input.zig"
+    },
+    "src/ui/diagram/mermaid.zig": {
+      "root": "reirin",
+      "import": "ui/diagram/mermaid.zig"
+    },
+    "src/ui/diagram/render.zig": {
+      "root": "reirin",
+      "import": "ui/diagram/render.zig"
+    },
+    "src/ui/event_loop.zig": {
+      "root": "reirin",
+      "import": "ui/event_loop.zig"
+    },
+    "src/ui/footer/approval_ui.zig": {
+      "root": "reirin",
+      "import": "ui/footer/approval_ui.zig"
+    },
+    "src/ui/footer/compact_command_menu_presentation.zig": {
+      "root": "reirin",
+      "import": "ui/footer/compact_command_menu_presentation.zig"
+    },
+    "src/ui/footer/help_menu_presentation.zig": {
+      "root": "reirin",
+      "import": "ui/footer/help_menu_presentation.zig"
+    },
+    "src/ui/footer/input_presentation.zig": {
+      "root": "reirin",
+      "import": "ui/footer/input_presentation.zig"
+    },
+    "src/ui/footer/interaction_state.zig": {
+      "root": "reirin",
+      "import": "ui/footer/interaction_state.zig"
+    },
+    "src/ui/footer/mcp_menu_presentation.zig": {
+      "root": "reirin",
+      "import": "ui/footer/mcp_menu_presentation.zig"
+    },
+    "src/ui/footer/model_menu_presentation.zig": {
+      "root": "reirin",
+      "import": "ui/footer/model_menu_presentation.zig"
+    },
+    "src/ui/footer/paper.zig": {
+      "root": "reirin",
+      "import": "ui/footer/paper.zig"
+    },
+    "src/ui/footer/picker_presentation.zig": {
+      "root": "reirin",
+      "import": "ui/footer/picker_presentation.zig"
+    },
+    "src/ui/footer/progress_panel_presentation.zig": {
+      "root": "reirin",
+      "import": "ui/footer/progress_panel_presentation.zig"
+    },
+    "src/ui/footer/question_freeform_layout.zig": {
+      "root": "reirin",
+      "import": "ui/footer/question_freeform_layout.zig"
+    },
+    "src/ui/footer/question_ui.zig": {
+      "root": "reirin",
+      "import": "ui/footer/question_ui.zig"
+    },
+    "src/ui/footer/render_input.zig": {
+      "root": "reirin",
+      "import": "ui/footer/render_input.zig"
+    },
+    "src/ui/footer/resume_menu_presentation.zig": {
+      "root": "reirin",
+      "import": "ui/footer/resume_menu_presentation.zig"
+    },
+    "src/ui/footer/row_text.zig": {
+      "root": "reirin",
+      "import": "ui/footer/row_text.zig"
+    },
+    "src/ui/footer/selection_motion.zig": {
+      "root": "reirin",
+      "import": "ui/footer/selection_motion.zig"
+    },
+    "src/ui/footer/session_tree_presentation.zig": {
+      "root": "reirin",
+      "import": "ui/footer/session_tree_presentation.zig"
+    },
+    "src/ui/footer/settings_menu_presentation.zig": {
+      "root": "reirin",
+      "import": "ui/footer/settings_menu_presentation.zig"
+    },
+    "src/ui/footer/skills_menu_presentation.zig": {
+      "root": "reirin",
+      "import": "ui/footer/skills_menu_presentation.zig"
+    },
+    "src/ui/footer/status_band_presentation.zig": {
+      "root": "reirin",
+      "import": "ui/footer/status_band_presentation.zig"
+    },
+    "src/ui/footer/surface_frame.zig": {
+      "root": "reirin",
+      "import": "ui/footer/surface_frame.zig"
+    },
+    "src/ui/footer/surface_invalidation.zig": {
+      "root": "reirin",
+      "import": "ui/footer/surface_invalidation.zig"
+    },
+    "src/ui/footer/transcript_viewer_presentation.zig": {
+      "root": "reirin",
+      "import": "ui/footer/transcript_viewer_presentation.zig"
+    },
+    "src/ui/footer/viewport.zig": {
+      "root": "reirin",
+      "import": "ui/footer/viewport.zig"
+    },
+    "src/ui/full_transcript_screen.zig": {
+      "root": "reirin",
+      "import": "ui/full_transcript_screen.zig"
+    },
+    "src/ui/graph/canvas.zig": {
+      "root": "reirin",
+      "import": "ui/graph/canvas.zig"
+    },
+    "src/ui/graph/labels.zig": {
+      "root": "reirin",
+      "import": "ui/graph/labels.zig"
+    },
+    "src/ui/graph/layout_tests.zig": {
+      "root": "reirin",
+      "import": "ui/graph/layout_tests.zig"
+    },
+    "src/ui/input/escape_parser.zig": {
+      "root": "reirin",
+      "import": "ui/input/escape_parser.zig"
+    },
+    "src/ui/input/native_clear_probe.zig": {
+      "root": "reirin",
+      "import": "ui/input/native_clear_probe.zig"
+    },
+    "src/ui/input/runtime.zig": {
+      "root": "reirin",
+      "import": "ui/input/runtime.zig"
+    },
+    "src/ui/input/shortcuts.zig": {
+      "root": "reirin",
+      "import": "ui/input/shortcuts.zig"
+    },
+    "src/ui/input/terminal_action_decoder.zig": {
+      "root": "reirin",
+      "import": "ui/input/terminal_action_decoder.zig"
+    },
+    "src/ui/input/visual_layout.zig": {
+      "root": "reirin",
+      "import": "ui/input/visual_layout.zig"
+    },
+    "src/ui/motion/clock.zig": {
+      "root": "reirin",
+      "import": "ui/motion/clock.zig"
+    },
+    "src/ui/motion/curves.zig": {
+      "root": "reirin",
+      "import": "ui/motion/curves.zig"
+    },
+    "src/ui/motion/effects.zig": {
+      "root": "reirin",
+      "import": "ui/motion/effects.zig"
+    },
+    "src/ui/motion/spec.zig": {
+      "root": "reirin",
+      "import": "ui/motion/spec.zig"
+    },
+    "src/ui/plan_graph_layout.zig": {
+      "root": "reirin",
+      "import": "ui/plan_graph_layout.zig"
+    },
+    "src/ui/daemon_footer.zig": {
+      "root": "reirin",
+      "import": "ui/daemon_footer.zig"
+    },
+    "src/ui/daemon_render.zig": {
+      "root": "reirin",
+      "import": "ui/daemon_render.zig"
+    },
+    "src/ui/daemon_surfaces.zig": {
+      "root": "reirin",
+      "import": "ui/daemon_surfaces.zig"
+    },
+    "src/ui/render.zig": {
+      "root": "reirin",
+      "import": "ui/render.zig"
+    },
+    "src/ui/render_engine/activity_overlay.zig": {
+      "root": "reirin",
+      "import": "ui/render_engine/activity_overlay.zig"
+    },
+    "src/ui/render_engine/assistant_wrap.zig": {
+      "root": "reirin",
+      "import": "ui/render_engine/assistant_wrap.zig"
+    },
+    "src/ui/render_engine/build_checkpoint.zig": {
+      "root": "reirin",
+      "import": "ui/render_engine/build_checkpoint.zig"
+    },
+    "src/ui/render_engine/footer_layout.zig": {
+      "root": "reirin",
+      "import": "ui/render_engine/footer_layout.zig"
+    },
+    "src/ui/render_engine/frame_builder.zig": {
+      "root": "reirin",
+      "import": "ui/render_engine/frame_builder.zig"
+    },
+    "src/ui/render_engine/frame_cell_match.zig": {
+      "root": "reirin",
+      "import": "ui/render_engine/frame_cell_match.zig"
+    },
+    "src/ui/render_engine/frame_fixed_point.zig": {
+      "root": "reirin",
+      "import": "ui/render_engine/frame_fixed_point.zig"
+    },
+    "src/ui/render_engine/frame_layout.zig": {
+      "root": "reirin",
+      "import": "ui/render_engine/frame_layout.zig"
+    },
+    "src/ui/render_engine/frame_retention.zig": {
+      "root": "reirin",
+      "import": "ui/render_engine/frame_retention.zig"
+    },
+    "src/ui/render_engine/frame_scroll_plan.zig": {
+      "root": "reirin",
+      "import": "ui/render_engine/frame_scroll_plan.zig"
+    },
+    "src/ui/render_engine/frame_surface.zig": {
+      "root": "reirin",
+      "import": "ui/render_engine/frame_surface.zig"
+    },
+    "src/ui/render_engine/paint_plan.zig": {
+      "root": "reirin",
+      "import": "ui/render_engine/paint_plan.zig"
+    },
+    "src/ui/render_engine/terminal_diff.zig": {
+      "root": "reirin",
+      "import": "ui/render_engine/terminal_diff.zig"
+    },
+    "src/ui/render_engine/transcript_blocks.zig": {
+      "root": "reirin",
+      "import": "ui/render_engine/transcript_blocks.zig"
+    },
+    "src/ui/render_engine/transcript_measure.zig": {
+      "root": "reirin",
+      "import": "ui/render_engine/transcript_measure.zig"
+    },
+    "src/ui/render_engine/turn_outline_presentation.zig": {
+      "root": "reirin",
+      "import": "ui/render_engine/turn_outline_presentation.zig"
+    },
+    "src/ui/render_engine/viewport_selection.zig": {
+      "root": "reirin",
+      "import": "ui/render_engine/viewport_selection.zig"
+    },
+    "src/ui/render_request.zig": {
+      "root": "reirin",
+      "import": "ui/render_request.zig"
+    },
+    "src/ui/resize_runtime.zig": {
+      "root": "reirin",
+      "import": "ui/resize_runtime.zig"
+    },
+    "src/ui/resize_tests.zig": {
+      "root": "reirin",
+      "import": "ui/resize_tests.zig"
+    },
+    "src/ui/shell_runtime.zig": {
+      "root": "reirin",
+      "import": "ui/shell_runtime.zig"
+    },
+    "src/ui/terminal/cursor_probe.zig": {
+      "root": "reirin",
+      "import": "ui/terminal/cursor_probe.zig"
+    },
+    "src/ui/terminal/graphics_protocol.zig": {
+      "root": "reirin",
+      "import": "ui/terminal/graphics_protocol.zig"
+    },
+    "src/ui/terminal/terminal.zig": {
+      "root": "reirin",
+      "import": "ui/terminal/terminal.zig"
+    },
+    "src/ui/terminal/theme_monitor.zig": {
+      "root": "reirin",
+      "import": "ui/terminal/theme_monitor.zig"
+    },
+    "src/ui/terminal/theme_protocol.zig": {
+      "root": "reirin",
+      "import": "ui/terminal/theme_protocol.zig"
+    },
+    "src/ui/transcript/code_action_presentation.zig": {
+      "root": "reirin",
+      "import": "ui/transcript/code_action_presentation.zig"
+    },
+    "src/ui/transcript/command_output_runtime.zig": {
+      "root": "reirin",
+      "import": "ui/transcript/command_output_runtime.zig"
+    },
+    "src/ui/transcript/evidence_card_notice.zig": {
+      "root": "reirin",
+      "import": "ui/transcript/evidence_card_notice.zig"
+    },
+    "src/ui/transcript/full_transcript_worker.zig": {
+      "root": "reirin",
+      "import": "ui/transcript/full_transcript_worker.zig"
+    },
+    "src/ui/transcript/motion_budget_tests.zig": {
+      "root": "reirin",
+      "import": "ui/transcript/motion_budget_tests.zig"
+    },
+    "src/ui/transcript/painter.zig": {
+      "root": "reirin",
+      "import": "ui/transcript/painter.zig"
+    },
+    "src/ui/transcript/payload_compression.zig": {
+      "root": "reirin",
+      "import": "ui/transcript/payload_compression.zig"
+    },
+    "src/ui/transcript/resume_projection.zig": {
+      "root": "reirin",
+      "import": "ui/transcript/resume_projection.zig"
+    },
+    "src/ui/transcript/runtime.zig": {
+      "root": "reirin",
+      "import": "ui/transcript/runtime.zig"
+    },
+    "src/ui/transcript/runtime_tests.zig": {
+      "root": "reirin",
+      "import": "ui/transcript/runtime_tests.zig"
+    },
+    "src/ui/transcript/shimmer_runtime.zig": {
+      "root": "reirin",
+      "import": "ui/transcript/shimmer_runtime.zig"
+    },
+    "src/ui/transcript/source_preparation.zig": {
+      "root": "reirin",
+      "import": "ui/transcript/source_preparation.zig"
+    },
+    "src/ui/transcript/store.zig": {
+      "root": "reirin",
+      "import": "ui/transcript/store.zig"
+    },
+    "src/ui/transcript/tool_group_projection.zig": {
+      "root": "reirin",
+      "import": "ui/transcript/tool_group_projection.zig"
+    },
+    "src/ui/tsp/chrome_projector.zig": {
+      "root": "reirin",
+      "import": "ui/tsp/chrome_projector.zig"
+    },
+    "src/ui/tsp/probe.zig": {
+      "root": "reirin",
+      "import": "ui/tsp/probe.zig"
+    },
+    "src/ui/tsp/protocol.zig": {
+      "root": "reirin",
+      "import": "ui/tsp/protocol.zig"
+    },
+    "src/ui/tsp/root.zig": {
+      "root": "reirin",
+      "import": "ui/tsp/root.zig"
+    },
+    "src/ui/tsp/session.zig": {
+      "root": "reirin",
+      "import": "ui/tsp/session.zig"
+    },
+    "src/ui/tsp/transcript_projector.zig": {
+      "root": "reirin",
+      "import": "ui/tsp/transcript_projector.zig"
+    },
+    "src/ui/tsp/utf16.zig": {
+      "root": "reirin",
+      "import": "ui/tsp/utf16.zig"
+    },
+    "src/ui/tsp/visual_bridge.zig": {
+      "root": "reirin",
+      "import": "ui/tsp/visual_bridge.zig"
+    },
+    "src/ui/visual/draw.zig": {
+      "root": "reirin",
+      "import": "ui/visual/draw.zig"
+    },
+    "src/ui/visual/inline_card.zig": {
+      "root": "reirin",
+      "import": "ui/visual/inline_card.zig"
+    },
+    "src/ui/visual/root.zig": {
+      "root": "reirin",
+      "import": "ui/visual/root.zig"
+    },
+    "src/ui/visual/scene.zig": {
+      "root": "reirin",
+      "import": "ui/visual/scene.zig"
+    },
+    "src/ui/visual/viewer.zig": {
+      "root": "reirin",
+      "import": "ui/visual/viewer.zig"
+    },
+    "src/computer_helper/protected_pids.zig": {
+      "root": "computer_helper",
+      "import": "protected_pids.zig"
+    }
+  }
+}

@@ -1,0 +1,1960 @@
+import { CoreOutput, maxCoreMessageBytes } from "./core-output.js";
+import { loadModule } from "./wasm-module.js";
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+const strictDecoder = new TextDecoder("utf-8", { fatal: true });
+const workspaceInfoLimit = 4 * 1024;
+const workspaceCommandLimit = 64 * 1024;
+const workspaceOutputLimit = 64 * 1024;
+const maxInstructionsBytes = 64 * 1024;
+const maxCredentialBytes = 16 * 1024;
+const maxProviderSettingsBytes = 1024 * 1024;
+const providerProtocols = new Set(["openai-chat-completions", "openai-responses", "anthropic-messages"]);
+const maxModelBytes = 1024;
+// Matches the kernel's ReasoningEffort.max_name_bytes.
+const maxEffortBytes = 64;
+const maxUrlBytes = 16 * 1024;
+const maxModelCatalogBytes = 4 * 1024 * 1024;
+const maxModelCatalogEntries = 10_000;
+const streamReadsPerTaskYield = 32;
+const transportActivityIntervalMs = 250;
+const maxUnreadEventBytes = 1024 * 1024;
+const maxUnreadEvents = 256;
+// Prompt image limits mirror the host tool result image contract: the kernel
+// validates content, the SDK bounds the frame before it reaches the core.
+const maxPromptImages = 8;
+const maxPromptImageDataBytes = 5 * 1024 * 1024;
+const maxPromptImagesBytes = 8 * 1024 * 1024;
+// The core's ACP reader drops frames over 8 MiB without a request id to answer
+// (jsonrpc frame_resource_byte_limit), so the SDK must never emit one. The
+// envelope allowance covers the method key and request id.
+const maxPromptFrameBytes = 8 * 1024 * 1024;
+const promptFrameEnvelopeBytes = 128;
+const maxSteeringMessageBytes = 64 * 1024;
+const maxSteeringMessages = 64;
+const maxSteeringQueueBytes = 1024 * 1024;
+// tool_start events carry a bounded preview of the tool input; larger inputs
+// are marked truncated instead of dropped or sent whole.
+const maxToolStartInputBytes = 64 * 1024;
+
+function boundedString(value, name, maxBytes, required) {
+  if (value === undefined && !required) return undefined;
+  if (typeof value !== "string" || value.length === 0) {
+    throw new TypeError(`${name} ${required ? "is required and " : ""}must be a non-empty string`);
+  }
+  if (encoder.encode(value).length > maxBytes) {
+    throw new RangeError(`${name} exceeds the ${maxBytes} byte libreirin limit`);
+  }
+  return value;
+}
+
+function plainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+// Splits "<provider>:<model>" at the first colon, like the kernel's ModelRef.
+function modelRefProvider(value, name, providers) {
+  boundedString(value, name, maxModelBytes, true);
+  const colon = value.indexOf(":");
+  if (colon <= 0 || colon === value.length - 1) {
+    throw new TypeError(`${name} must be "<provider>:<model>"`);
+  }
+  const id = value.slice(0, colon);
+  if (!Object.hasOwn(providers, id)) throw new TypeError(`${name} names unknown provider ${id}`);
+  const provider = providers[id];
+  if (!plainObject(provider)) throw new TypeError(`providers.${id} must be an object`);
+  if (!providerProtocols.has(provider.protocol)) throw new TypeError(`providers.${id}.protocol is unsupported`);
+  return provider;
+}
+
+// Hosts configure providers with the same schema as ~/.reirin/settings.json
+// (`providers`, `model`, optional `search_model`/`vision_model`); the kernel
+// validates the definitions. Secrets never enter the kernel: `credentials`
+// maps each definition's `auth.env` slot to its value, and the host transport
+// attaches it per request.
+function normalizeProviderSettings(options) {
+  if (!plainObject(options.providers) || Object.keys(options.providers).length === 0) {
+    throw new TypeError("providers is required and must map provider ids to definitions");
+  }
+  const routes = { model: options.model };
+  if (options.search_model !== undefined) routes.search_model = options.search_model;
+  if (options.vision_model !== undefined) routes.vision_model = options.vision_model;
+  const credentials = options.credentials ?? {};
+  if (!plainObject(credentials)) throw new TypeError("credentials must map environment slot names to strings");
+  for (const [slot, secret] of Object.entries(credentials)) {
+    boundedString(secret, `credentials.${slot}`, maxCredentialBytes, true);
+  }
+  for (const [name, value] of Object.entries(routes)) {
+    const provider = modelRefProvider(value, name, options.providers);
+    const slot = provider.auth?.type === "none" ? undefined : provider.auth?.env;
+    if (typeof slot === "string" && typeof credentials[slot] !== "string") {
+      throw new TypeError(`credentials.${slot} is required by ${name}`);
+    }
+  }
+  const settings = JSON.stringify({ providers: options.providers, ...routes });
+  if (encoder.encode(settings).length > maxProviderSettingsBytes) {
+    throw new RangeError(`provider configuration exceeds the ${maxProviderSettingsBytes} byte libreirin limit`);
+  }
+  return { settings, credentials };
+}
+
+/**
+ * Converts the kernel's host request header frame into fetch headers. The
+ * frame is `{headers:[{name,value}], auth:null|{type,env}}`; the secret for
+ * `auth.env` comes from the host-owned `credentials` map.
+ */
+export function hostRequestHeaders(frame, credentials) {
+  const parsed = JSON.parse(frame || "{}");
+  const { headers: list = [], auth = null } = Array.isArray(parsed) ? { headers: parsed } : parsed;
+  const headers = new Headers();
+  for (const { name, value } of list) headers.append(name, value);
+  if (auth) {
+    const secret = credentials?.[auth.env];
+    if (typeof secret !== "string" || secret.length === 0) {
+      throw new TypeError(`credential ${auth.env} is not configured`);
+    }
+    if (auth.type === "bearer") headers.set("authorization", `Bearer ${secret}`);
+    else if (auth.type === "x-api-key") headers.set("x-api-key", secret);
+    else throw new TypeError(`unsupported provider auth type ${auth.type}`);
+  }
+  return headers;
+}
+
+// Mirrors the kernel's ReasoningEffort.parse: "auto"/"adaptive"/"default" pick
+// the model default; anything else must be a bounded effort name.
+function normalizeEffort(value) {
+  if (value === undefined) return undefined;
+  boundedString(value, "effort", maxEffortBytes, false);
+  if (!/^[A-Za-z0-9._-]+$/.test(value)) {
+    throw new TypeError('effort must use only letters, digits, ".", "-", or "_"');
+  }
+  return value;
+}
+
+// Mirrors the CLI's --fast/--no-fast toggle: a strict boolean, with undefined
+// leaving the model default in place.
+function normalizeFast(value) {
+  if (value === undefined) return undefined;
+  if (typeof value !== "boolean") {
+    throw new TypeError("fast must be a boolean");
+  }
+  return value;
+}
+
+function normalizeAgentOptions(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new TypeError("createReirinAgent() options must be an object");
+  }
+  const options = { ...value };
+  if (Object.hasOwn(options, "env")) {
+    throw new TypeError("createReirinAgent() does not accept env; pass providers, model, and credentials");
+  }
+  const { settings, credentials } = normalizeProviderSettings(options);
+  options.providerSettings = settings;
+  options.credentials = credentials;
+  options.effort = normalizeEffort(options.effort);
+  options.fast = normalizeFast(options.fast);
+  return options;
+}
+
+function wasmHostArgs({ providerSettings, effort, fast }) {
+  return [
+    ...(providerSettings === undefined ? [] : [`--host-provider-settings=${providerSettings}`]),
+    ...(effort === undefined ? [] : [`--host-effort=${effort}`]),
+    ...(fast === undefined ? [] : [`--host-fast=${fast}`]),
+  ];
+}
+
+// The kernel rejects an unsupported effort or fast lane during initialize;
+// these messages originate only from that validation, so the rejection is
+// safe to retype.
+function agentBootstrapError(error) {
+  if (error instanceof Error &&
+    (error.message === "Invalid reasoning effort" || error.message.startsWith("Reasoning effort"))) {
+    error.code ??= "LIBREIRIN_UNSUPPORTED_EFFORT";
+  }
+  if (error instanceof Error && error.message.startsWith("Fast mode")) {
+    error.code ??= "LIBREIRIN_UNSUPPORTED_FAST";
+  }
+  return error;
+}
+
+async function cancelResponseBody(response) {
+  try {
+    await response.body?.cancel();
+  } catch {}
+}
+
+async function readBoundedResponseText(response, limit) {
+  const declared = Number(response.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > limit) {
+    await cancelResponseBody(response);
+    throw new RangeError(`model catalog exceeds the ${limit} byte libreirin limit`);
+  }
+  if (!response.body) {
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (bytes.length > limit) throw new RangeError(`model catalog exceeds the ${limit} byte libreirin limit`);
+    return strictDecoder.decode(bytes);
+  }
+
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value?.length) continue;
+    total += value.length;
+    if (total > limit) {
+      try {
+        await reader.cancel();
+      } catch {}
+      throw new RangeError(`model catalog exceeds the ${limit} byte libreirin limit`);
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return strictDecoder.decode(bytes);
+}
+
+const modelListPaths = {
+  "openai-chat-completions": "/models",
+  "openai-responses": "/models",
+  "anthropic-messages": "/v1/models",
+};
+
+/**
+ * Lists model ids from one configured provider's model-list endpoint.
+ * `provider` is a settings-shaped definition; `credentials` maps its
+ * `auth.env` slot to the secret.
+ */
+export async function listModels(options = {}) {
+  if (!plainObject(options)) throw new TypeError("listModels() options must be an object");
+  const provider = options.provider;
+  if (!plainObject(provider) || !providerProtocols.has(provider.protocol)) {
+    throw new TypeError("listModels() requires a configured provider definition");
+  }
+  const base = boundedString(provider.base_url, "provider.base_url", maxUrlBytes, true).replace(/\/+$/, "");
+  const fetchModels = options.fetch ?? globalThis.fetch?.bind(globalThis);
+  if (typeof fetchModels !== "function") throw new TypeError("fetch is unavailable");
+  const auth = provider.auth?.type === "none" ? null : { type: provider.auth?.type, env: provider.auth?.env };
+  const headers = hostRequestHeaders(JSON.stringify({
+    headers: provider.protocol === "anthropic-messages" ? [{ name: "anthropic-version", value: "2023-06-01" }] : [],
+    auth,
+  }), options.credentials);
+  const response = await fetchModels(`${base}${modelListPaths[provider.protocol]}`, { method: "GET", headers });
+  if (!response.ok) {
+    await cancelResponseBody(response);
+    throw new Error(`model catalog request failed with HTTP ${response.status}`);
+  }
+
+  let catalog;
+  try {
+    catalog = JSON.parse(await readBoundedResponseText(response, maxModelCatalogBytes));
+  } catch (error) {
+    if (error instanceof RangeError) throw error;
+    throw new TypeError("model catalog response is malformed");
+  }
+  if (!catalog || typeof catalog !== "object" || !Array.isArray(catalog.data)) {
+    throw new TypeError("model catalog response is malformed");
+  }
+  if (catalog.data.length > maxModelCatalogEntries) {
+    throw new RangeError(`model catalog exceeds the ${maxModelCatalogEntries} entry libreirin limit`);
+  }
+
+  const ids = new Set();
+  for (const entry of catalog.data) {
+    if (!entry || typeof entry !== "object") continue;
+    if (typeof entry.id !== "string" || entry.id.length === 0) continue;
+    if (encoder.encode(entry.id).length > maxModelBytes) continue;
+    ids.add(entry.id);
+  }
+  return [...ids].sort();
+}
+
+function validWorkspacePath(path) {
+  if (typeof path !== "string" || !path.startsWith("/") || path.includes("\0")) return false;
+  if (strictDecoder.decode(encoder.encode(path)) !== path) return false;
+  if (path === "/") return true;
+  if (path.endsWith("/")) return false;
+  return path.slice(1).split("/").every((part) => part && part !== "." && part !== "..");
+}
+
+function prepareWorkspaceAdapter(workspace) {
+  if (workspace == null) return { present: false, valid: false };
+  try {
+    const info = workspace.info;
+    const permission = workspace.permission;
+    if (!info || typeof workspace.exec !== "function" || info.version !== 1 ||
+      !validWorkspacePath(info.root) || !validWorkspacePath(info.cwd) ||
+      !validWorkspacePath(info.home) || info.cwd !== info.root ||
+      info.gitAvailable !== false || info.ephemeral !== true ||
+      (permission !== "allow-sandboxed" && permission !== "prompt")) {
+      return { present: true, valid: false };
+    }
+    const value = {
+      version: 1,
+      root: info.root,
+      cwd: info.cwd,
+      home: info.home,
+      git: false,
+      ephemeral: true,
+      permission,
+    };
+    const encoded = encoder.encode(JSON.stringify(value));
+    if (encoded.length > workspaceInfoLimit) return { present: true, valid: false };
+    return { present: true, valid: true, adapter: workspace, info: value, encoded };
+  } catch {
+    return { present: true, valid: false };
+  }
+}
+
+function utf8Prefix(value, limit) {
+  if (value.length <= limit) return value;
+  let end = limit;
+  while (end > 0 && (value[end] & 0xc0) === 0x80) end -= 1;
+  return value.subarray(0, end);
+}
+
+export const reirinSdkApiVersion = 2;
+
+export function supportsJspi() {
+  return typeof WebAssembly.Suspending === "function" &&
+    typeof WebAssembly.promising === "function";
+}
+
+export function encodeXtermKeyEvent(event) {
+  if (event.type !== "keydown" || event.altKey || event.ctrlKey) return null;
+  if (event.key === "Enter" && event.shiftKey && !event.metaKey) return "\x1b[13;2u";
+  if (event.metaKey) {
+    const modifiers = 8 | (event.shiftKey ? 1 : 0);
+    if (event.key === "Backspace") return `\x1b[127;${modifiers + 1}u`;
+    const arrow = { ArrowUp: "A", ArrowDown: "B", ArrowRight: "C", ArrowLeft: "D" }[event.key];
+    if (arrow) return `\x1b[1;${modifiers + 1}${arrow}`;
+    const shortcut = { a: 97, c: 99, x: 120, z: 122 }[event.key.toLowerCase()];
+    if (shortcut) return `\x1b[${shortcut};${modifiers + 1}u`;
+  }
+  return null;
+}
+
+function xtermPointerCell(term, event) {
+  const root = term.element;
+  const screen = root?.querySelector?.(".xterm-screen") || root;
+  const rect = screen?.getBoundingClientRect?.();
+  if (!rect || rect.width <= 0 || rect.height <= 0 || term.cols <= 0 || term.rows <= 0) return null;
+  if (event.clientX < rect.left || event.clientX >= rect.right ||
+    event.clientY < rect.top || event.clientY >= rect.bottom) return null;
+  return {
+    column: Math.min(term.cols, Math.floor((event.clientX - rect.left) * term.cols / rect.width) + 1),
+    row: Math.min(term.rows, Math.floor((event.clientY - rect.top) * term.rows / rect.height) + 1),
+  };
+}
+
+function installXtermClickHandler(term, callback) {
+  const element = term.element;
+  if (typeof element?.addEventListener !== "function") return () => {};
+  let pointerDown = null;
+  const down = (event) => {
+    if (event.button !== 0) return;
+    pointerDown = { id: event.pointerId, x: event.clientX, y: event.clientY };
+  };
+  const up = (event) => {
+    const start = pointerDown;
+    pointerDown = null;
+    if (!start || event.button !== 0 || event.pointerId !== start.id ||
+      event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;
+    const dx = event.clientX - start.x;
+    const dy = event.clientY - start.y;
+    if (dx * dx + dy * dy > 16) return;
+    if (term.modes?.mouseTrackingMode && term.modes.mouseTrackingMode !== "none") return;
+    const cell = xtermPointerCell(term, event);
+    if (!cell) return;
+    callback(`\x1b[<0;${cell.column};${cell.row}M\x1b[<0;${cell.column};${cell.row}m`);
+  };
+  const cancel = () => { pointerDown = null; };
+  element.addEventListener("pointerdown", down);
+  element.addEventListener("pointerup", up);
+  element.addEventListener("pointercancel", cancel);
+  return () => {
+    element.removeEventListener("pointerdown", down);
+    element.removeEventListener("pointerup", up);
+    element.removeEventListener("pointercancel", cancel);
+  };
+}
+
+function installXtermShortcutHandler(term, callback) {
+  const element = term.element;
+  if (typeof element?.addEventListener !== "function") return () => {};
+  const keydown = (event) => {
+    if (xtermSelectionOwnsShortcut(term, event)) return;
+    const data = encodeXtermKeyEvent(event);
+    if (data === null) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    callback(data);
+  };
+  element.addEventListener("keydown", keydown, true);
+  return () => element.removeEventListener("keydown", keydown, true);
+}
+
+function xtermSelectionOwnsShortcut(term, event) {
+  return event.type === "keydown" && event.metaKey &&
+    (event.key.toLowerCase() === "c" || event.key.toLowerCase() === "x") &&
+    term.hasSelection?.();
+}
+
+export function xtermAdapter(term) {
+  let keyDataHandler = null;
+  if (typeof term.attachCustomKeyEventHandler === "function") {
+    term.attachCustomKeyEventHandler((event) => {
+      if (xtermSelectionOwnsShortcut(term, event)) return true;
+      const data = encodeXtermKeyEvent(event);
+      if (data === null || keyDataHandler === null) return true;
+      keyDataHandler(data);
+      return false;
+    });
+  }
+  return {
+    write(bytes) { term.write(typeof bytes === "string" ? bytes : decoder.decode(bytes)); },
+    onData(callback) { const disposable = term.onData(callback); return () => disposable.dispose(); },
+    onKeyData(callback) {
+      keyDataHandler = callback;
+      const removeShortcutHandler = installXtermShortcutHandler(term, callback);
+      const removeClickHandler = installXtermClickHandler(term, callback);
+      return () => {
+        removeShortcutHandler();
+        removeClickHandler();
+        if (keyDataHandler === callback) keyDataHandler = null;
+      };
+    },
+    get cols() { return term.cols; },
+    get rows() { return term.rows; },
+    onResize(callback) { const disposable = term.onResize(callback); return () => disposable.dispose(); },
+  };
+}
+
+class ByteQueue {
+  chunks = [];
+  waiters = [];
+  closed = false;
+
+  push(bytes) {
+    if (this.closed) throw new Error("reirin runtime stdin is closed");
+    if (!bytes.length) return;
+    this.chunks.push(bytes);
+    this.wake();
+  }
+
+  read(max) {
+    if (!this.chunks.length) return null;
+    const chunk = this.chunks[0];
+    const value = chunk.subarray(0, max);
+    if (value.length === chunk.length) this.chunks.shift();
+    else this.chunks[0] = chunk.subarray(value.length);
+    return value;
+  }
+
+  wait(timeoutMs) {
+    if (this.closed) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer;
+      const waiter = () => {
+        if (settled) return;
+        settled = true;
+        if (timer !== undefined) clearTimeout(timer);
+        resolve(true);
+      };
+      this.waiters.push(waiter);
+      if (timeoutMs !== undefined) {
+        timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          const index = this.waiters.indexOf(waiter);
+          if (index >= 0) this.waiters.splice(index, 1);
+          resolve(false);
+        }, timeoutMs);
+      }
+    });
+  }
+
+  close() {
+    this.closed = true;
+    this.wake();
+  }
+
+  wake() {
+    this.waiters.splice(0).forEach((resolve) => resolve());
+  }
+}
+
+function raceWithTimeout(promise, timeoutMs, timeoutValue) {
+  let timer;
+  return new Promise((resolve, reject) => {
+    timer = setTimeout(() => resolve(timeoutValue), timeoutMs);
+    promise.then(
+      (value) => { clearTimeout(timer); resolve(value); },
+      (error) => { clearTimeout(timer); reject(error); },
+    );
+  });
+}
+
+function yieldToHostTask() {
+  if (typeof globalThis.setImmediate === "function") {
+    return new Promise((resolve) => globalThis.setImmediate(resolve));
+  }
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+function createRuntime(options) {
+  // Creating this inside a Wasm call would retain that instance through the error stack.
+  const abortReason = new DOMException("This operation was aborted", "AbortError");
+  const stdin = new ByteQueue();
+  const streams = new Map();
+  const httpRequests = new Set();
+  const steering = [];
+  let steeringBytes = 0;
+  let steeringOpen = false;
+  const workspaceExecs = new Set();
+  const workspace = prepareWorkspaceAdapter(options.workspace);
+  const args = ["reirin", ...(options.args || [])];
+  const env = Object.entries(options.env || {}).map(([key, value]) => `${key}=${value}`);
+  let instance;
+  let nextHandle = 1;
+  let exitedResolve;
+  let exitCode = null;
+  let aborted = false;
+  let coreOutput;
+  let outputError;
+  const exited = new Promise((resolve) => { exitedResolve = resolve; });
+  const markExited = (code) => {
+    if (exitCode !== null) return;
+    exitCode = code;
+    exitedResolve(code);
+  };
+  const memory = () => instance.exports.memory;
+  const bytes = (ptr, len) => new Uint8Array(memory().buffer, ptr, len);
+  const text = (ptr, len) => decoder.decode(bytes(ptr, len));
+  const writeU32 = (ptr, value) => new DataView(memory().buffer).setUint32(ptr, value, true);
+  const writeU64 = (ptr, value) => new DataView(memory().buffer).setBigUint64(ptr, BigInt(value), true);
+
+  function checkedBytes(ptr, len) {
+    if (!Number.isInteger(ptr) || !Number.isInteger(len) || ptr < 0 || len < 0 ||
+      ptr > memory().buffer.byteLength || len > memory().buffer.byteLength - ptr) return null;
+    return bytes(ptr, len);
+  }
+
+  function writeVector(values, ptrs, data) {
+    let cursor = data;
+    values.forEach((value, index) => {
+      const encoded = encoder.encode(`${value}\0`);
+      writeU32(ptrs + index * 4, cursor);
+      bytes(cursor, encoded.length).set(encoded);
+      cursor += encoded.length;
+    });
+  }
+
+  function emitStdout(chunk) {
+    if (options.stdout) return options.stdout(chunk);
+  }
+
+  function fdWrite(fd, iovs, count, nwritten) {
+    if (options.traceWasi) console.error("wasi fd_write", { fd, count });
+    const view = new DataView(memory().buffer);
+    let total = 0;
+    for (let index = 0; index < count; index++) {
+      total += view.getUint32(iovs + index * 8 + 4, true);
+    }
+    if (coreOutput && total > maxCoreMessageBytes) throw new RangeError("core output message exceeds 64 MiB");
+    if (fd === 1 || fd === 2) {
+      const chunk = new Uint8Array(total);
+      let offset = 0;
+      for (let index = 0; index < count; index++) {
+        const ptr = view.getUint32(iovs + index * 8, true);
+        const len = view.getUint32(iovs + index * 8 + 4, true);
+        chunk.set(bytes(ptr, len), offset);
+        offset += len;
+      }
+      if (fd === 1) {
+        const pending = emitStdout(chunk);
+        if (coreOutput && pending) return Promise.resolve(pending).then(() => {
+          writeU32(nwritten, total);
+          return 0;
+        });
+      }
+      else if (typeof options.stderr === "function") options.stderr(chunk);
+      else console.warn(decoder.decode(chunk));
+    }
+    writeU32(nwritten, total);
+    return 0;
+  }
+
+  function fdRead(fd, iovs, count, nread) {
+    if (fd !== 0) return 8;
+    const attempt = () => {
+      const view = new DataView(memory().buffer);
+      let total = 0;
+      for (let index = 0; index < count; index++) {
+        const ptr = view.getUint32(iovs + index * 8, true);
+        const len = view.getUint32(iovs + index * 8 + 4, true);
+        const chunk = stdin.read(len);
+        if (!chunk) break;
+        bytes(ptr, chunk.length).set(chunk);
+        total += chunk.length;
+        if (chunk.length < len) break;
+      }
+      if (total) { writeU32(nread, total); return 0; }
+      return null;
+    };
+    const immediate = attempt();
+    if (immediate !== null) return immediate;
+    if (stdin.closed) { writeU32(nread, 0); return 0; }
+    return stdin.wait().then(() => {
+      const result = attempt();
+      if (result !== null) return result;
+      writeU32(nread, 0);
+      return 0;
+    });
+  }
+
+  function pollOneoff(subscriptions, events, count, nevents) {
+    const view = new DataView(memory().buffer);
+    for (let index = 0; index < count; index++) {
+      const base = subscriptions + index * 48;
+      const type = view.getUint8(base + 8);
+      if (type === 1 && stdin.chunks.length) {
+        bytes(events, 32).fill(0);
+        bytes(events, 8).set(bytes(base, 8));
+        view.setUint8(events + 10, 1);
+        writeU32(nevents, 1);
+        return 0;
+      }
+    }
+    let timeout = null;
+    for (let index = 0; index < count; index++) {
+      const base = subscriptions + index * 48;
+      if (view.getUint8(base + 8) === 0) timeout = Number(view.getBigUint64(base + 24, true) / 1000000n);
+    }
+    return stdin.wait(timeout === null ? undefined : timeout).then(() => {
+      bytes(events, 32).fill(0);
+      bytes(events, 8).set(bytes(subscriptions, 8));
+      writeU32(nevents, 1);
+      return 0;
+    });
+  }
+
+  function termPollInput(timeoutMs) {
+    options.onTerminalPoll?.();
+    if (stdin.chunks.length) return 1;
+    if (stdin.closed) return -1;
+    if (timeoutMs === 0) return 0;
+    return stdin.wait(timeoutMs >= 0 ? timeoutMs : undefined).then(() =>
+      stdin.chunks.length ? 1 : (stdin.closed ? -1 : 0));
+  }
+
+  const hostCredentials = options.credentials ?? {};
+  function headersFromJson(ptr, len) {
+    return hostRequestHeaders(text(ptr, len), hostCredentials);
+  }
+
+  function streamOpen(methodPtr, methodLen, urlPtr, urlLen, headersPtr, headersLen, bodyPtr, bodyLen) {
+    const controller = new AbortController();
+    const handle = nextHandle++;
+    const state = {
+      controller,
+      reader: null,
+      leftover: new Uint8Array(),
+      response: null,
+      responseError: null,
+      responseSettled: null,
+      pendingRead: null,
+      readResult: null,
+      readError: null,
+      readsSinceTaskYield: 0,
+    };
+    streams.set(handle, state);
+    state.responseSettled = Promise.resolve().then(() => options.fetch(text(urlPtr, urlLen), {
+      method: text(methodPtr, methodLen),
+      headers: headersFromJson(headersPtr, headersLen),
+      body: bodyLen ? bytes(bodyPtr, bodyLen).slice() : undefined,
+      signal: controller.signal,
+    })).then((response) => {
+      state.response = response;
+      state.reader = response.body?.getReader() || null;
+    }).catch((error) => {
+      state.responseError = error;
+    });
+    return handle;
+  }
+
+  function streamStatus(handle, statusOut) {
+    const state = streams.get(handle);
+    if (!state) return -1;
+    const settled = () => {
+      if (state.responseError) return state.responseError?.name === "AbortError" ? -2 : -1;
+      if (!state.response) return 0;
+      new DataView(memory().buffer).setUint16(statusOut, state.response.status, true);
+      return 1;
+    };
+    const immediate = settled();
+    if (immediate !== 0) return immediate;
+    return raceWithTimeout(state.responseSettled.then(() => true), 50, false).then((ready) =>
+      ready ? settled() : 0);
+  }
+
+  function streamNext(handle, outPtr, outCap) {
+    const state = streams.get(handle);
+    if (!state) return -1;
+    const yieldAfterReadyResult = (result) => {
+      if (result <= 0) return result;
+      state.readsSinceTaskYield += 1;
+      if (state.readsSinceTaskYield < streamReadsPerTaskYield) return result;
+      state.readsSinceTaskYield = 0;
+      return yieldToHostTask().then(() => result);
+    };
+    const copy = (chunk) => {
+      const written = chunk.subarray(0, outCap);
+      bytes(outPtr, written.length).set(written);
+      state.leftover = chunk.subarray(written.length);
+      return written.length;
+    };
+    const consume = () => {
+      if (state.leftover.length) return copy(state.leftover);
+      if (state.readError) return state.readError?.name === "AbortError" ? -2 : -1;
+      if (!state.readResult) return null;
+      const { done, value } = state.readResult;
+      state.readResult = null;
+      if (done) return 0;
+      if (!value?.length) return null;
+      options.onTransportChunk?.(value.length);
+      return copy(value);
+    };
+    const immediate = consume();
+    if (immediate !== null) return yieldAfterReadyResult(immediate);
+    if (!state.reader) return 0;
+    if (!state.pendingRead) {
+      state.pendingRead = state.reader.read().then((result) => {
+        state.readResult = result;
+        state.pendingRead = null;
+      }).catch((error) => {
+        state.readError = error;
+        state.pendingRead = null;
+      });
+    }
+    return raceWithTimeout(state.pendingRead.then(() => true), 50, false).then((ready) => {
+      if (!ready) return -3;
+      const result = consume();
+      return result === null ? -3 : yieldAfterReadyResult(result);
+    });
+  }
+
+  function httpRequest(methodPtr, methodLen, urlPtr, urlLen, headersPtr, headersLen, bodyPtr, bodyLen, statusOut, responsePtr, responseCap) {
+    const controller = new AbortController();
+    httpRequests.add(controller);
+    let onAbort;
+    const cancelled = new Promise((resolve) => {
+      onAbort = () => resolve(-1);
+      controller.signal.addEventListener("abort", onAbort, { once: true });
+    });
+    const request = (async () => {
+      const response = await options.fetch(text(urlPtr, urlLen), {
+        method: text(methodPtr, methodLen),
+        headers: headersFromJson(headersPtr, headersLen),
+        body: bodyLen ? bytes(bodyPtr, bodyLen).slice() : undefined,
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) {
+        void cancelResponseBody(response);
+        return -1;
+      }
+      const body = new Uint8Array(await response.arrayBuffer());
+      if (controller.signal.aborted) return -1;
+      new DataView(memory().buffer).setUint16(statusOut, response.status, true);
+      if (body.length > responseCap) return -2;
+      bytes(responsePtr, body.length).set(body);
+      return body.length;
+    })().catch(() => -1);
+    return Promise.race([request, cancelled]).finally(() => {
+      controller.signal.removeEventListener("abort", onAbort);
+      httpRequests.delete(controller);
+    });
+  }
+
+  function clearSteering() {
+    steering.length = 0;
+    steeringBytes = 0;
+  }
+
+  function queueSteering(text) {
+    if (!steeringOpen) throw new Error("no prompt is running");
+    const value = encoder.encode(text);
+    if (value.length === 0) throw new TypeError("steering text cannot be empty");
+    if (value.length > maxSteeringMessageBytes) {
+      throw new RangeError(`steering text exceeds the ${maxSteeringMessageBytes} byte libreirin limit`);
+    }
+    if (steering.length >= maxSteeringMessages || value.length > maxSteeringQueueBytes - steeringBytes) {
+      throw new Error("steering queue is full");
+    }
+    steering.push(value);
+    steeringBytes += value.length;
+  }
+
+  function steeringTake(outputPtr, outputCap) {
+    const value = steering[0];
+    if (!value) return 0;
+    const output = checkedBytes(outputPtr, outputCap);
+    if (!output || value.length > output.length) return -1;
+    output.subarray(0, value.length).set(value);
+    steering.shift();
+    steeringBytes -= value.length;
+    return value.length;
+  }
+
+  let pendingHostToolResult = null;
+  function hostToolCall(namePtr, nameLen, argumentsPtr, argumentsLen, outputPtr, outputCap, statusPtr) {
+    pendingHostToolResult = null;
+    if (typeof options.hostToolExecutor !== "function") return -1;
+    if (options.traceWasi) console.error("reirin host tool call start");
+    let input;
+    try { input = JSON.parse(text(argumentsPtr, argumentsLen)); } catch { return -1; }
+    return Promise.resolve(options.hostToolExecutor(text(namePtr, nameLen), input)).then((result) => {
+      if (options.traceWasi) console.error("reirin host tool call settled", result.cancelled, result.isError);
+      if (result.cancelled) return -2;
+      const output = encoder.encode(result.content);
+      bytes(statusPtr, 1)[0] = (result.isError ? 1 : 0) + (result.rich ? 2 : 0);
+      if (output.length > outputCap) {
+        if (!result.rich || output.length > 8 * 1024 * 1024) return -3;
+        pendingHostToolResult = output;
+        return output.length;
+      }
+      bytes(outputPtr, output.length).set(output);
+      return output.length;
+    }).catch(() => -1);
+  }
+
+  function openUrl(urlPtr, urlLen) {
+    if (typeof options.openUrl !== "function") return 0;
+    return Promise.resolve().then(() => options.openUrl(text(urlPtr, urlLen))).then((accepted) =>
+      accepted === false ? 0 : 1).catch(() => 0);
+  }
+
+  function clipboardCopy(valuePtr, valueLen) {
+    let clipboard = options.clipboard;
+    if (clipboard === undefined) {
+      try { clipboard = globalThis.navigator?.clipboard; } catch { clipboard = null; }
+    }
+    if (typeof clipboard?.writeText !== "function") return Promise.resolve(0);
+    const value = text(valuePtr, valueLen);
+    return Promise.resolve().then(() => clipboard.writeText(value)).then((accepted) => {
+      if (accepted === false) return 0;
+      options.emit?.("clipboard.copy", { length: value.length });
+      return 1;
+    }).catch((error) => {
+      options.emit?.("clipboard.copy_error", { error });
+      return 0;
+    });
+  }
+
+  function oauthSessionLoad(outPtr, outCap, revisionPtr, revisionCap, revisionLenOut) {
+    if (!options.oauthSessionStore?.load) return -1;
+    return Promise.resolve().then(() => options.oauthSessionStore.load()).then((record) => {
+      if (!record) return -2;
+      const value = record.bytes instanceof Uint8Array ? record.bytes : new Uint8Array(record.bytes);
+      if (typeof record.revision !== "string") return -1;
+      const revision = encoder.encode(record.revision);
+      if (value.length > outCap || revision.length > revisionCap) return -3;
+      bytes(outPtr, value.length).set(value);
+      bytes(revisionPtr, revision.length).set(revision);
+      writeU32(revisionLenOut, revision.length);
+      return value.length;
+    }).catch(() => -1);
+  }
+
+  function oauthSessionCommit(valuePtr, valueLen, expectedPtr, expectedLen, revisionPtr, revisionCap, revisionLenOut) {
+    if (!options.oauthSessionStore?.commit) return -1;
+    const expectedRevision = expectedLen ? text(expectedPtr, expectedLen) : undefined;
+    const value = bytes(valuePtr, valueLen).slice();
+    return Promise.resolve().then(() => options.oauthSessionStore.commit(value, expectedRevision)).then((result) => {
+      if (typeof result?.revision !== "string") return -1;
+      const revision = encoder.encode(result.revision);
+      if (revision.length > revisionCap) return -1;
+      bytes(revisionPtr, revision.length).set(revision);
+      writeU32(revisionLenOut, revision.length);
+      return 0;
+    }).catch((error) => error?.code === "REIRIN_OAUTH_SESSION_REVISION_CONFLICT" ? -2 : -1);
+  }
+
+  function oauthSessionRemove(expectedPtr, expectedLen) {
+    if (!options.oauthSessionStore?.remove) return -1;
+    const expectedRevision = expectedLen ? text(expectedPtr, expectedLen) : undefined;
+    return Promise.resolve().then(() => options.oauthSessionStore.remove(expectedRevision)).then((result) =>
+      result === false || result === "missing" ? 1 : 0
+    ).catch((error) => error?.code === "REIRIN_OAUTH_SESSION_REVISION_CONFLICT" ? -2 : -1);
+  }
+
+  function configGet(idPtr, idLen, outPtr, outCap) {
+    if (!options.configStore?.get) return -2;
+    const configId = text(idPtr, idLen);
+    return Promise.resolve().then(() => options.configStore.get(configId)).then((value) => {
+      if (value === null || value === undefined) return -2;
+      if (typeof value !== "string") throw new TypeError("configStore.get() must return a string or null");
+      const encoded = encoder.encode(value);
+      if (encoded.length > outCap) return -3;
+      bytes(outPtr, encoded.length).set(encoded);
+      options.emit?.("config.restore", { configId, value });
+      return encoded.length;
+    }).catch((error) => {
+      options.emit?.("config.restore_error", { configId, error });
+      return -1;
+    });
+  }
+
+  function configSet(idPtr, idLen, valuePtr, valueLen) {
+    if (!options.configStore?.set) return 0;
+    const configId = text(idPtr, idLen);
+    const value = text(valuePtr, valueLen);
+    return Promise.resolve().then(() => options.configStore.set(configId, value)).then(() => {
+      options.emit?.("config.changed", { configId, value, source: "terminal" });
+      return 0;
+    }).catch((error) => {
+      options.emit?.("config.persist_error", { configId, error });
+      return -1;
+    });
+  }
+
+  function promptHistoryLoad(workspacePtr, workspaceLen, limit, outPtr, outCap) {
+    if (!options.promptHistoryStore?.load) return -1;
+    const workspaceRoot = text(workspacePtr, workspaceLen);
+    return Promise.resolve().then(() => options.promptHistoryStore.load(workspaceRoot, limit)).then((entries) => {
+      if (!Array.isArray(entries) || entries.some((entry) => typeof entry !== "string")) {
+        throw new TypeError("promptHistoryStore.load() must return an array of strings");
+      }
+      const value = encoder.encode(JSON.stringify(entries));
+      if (value.length > outCap) return -2;
+      bytes(outPtr, value.length).set(value);
+      options.emit?.("history.restore", { workspaceRoot, count: entries.length });
+      return value.length;
+    }).catch((error) => {
+      options.emit?.("history.restore_error", { workspaceRoot, error });
+      return -1;
+    });
+  }
+
+  function promptHistoryAppend(timestampMs, workspacePtr, workspaceLen, valuePtr, valueLen) {
+    if (!options.promptHistoryStore?.append) return -1;
+    const workspaceRoot = text(workspacePtr, workspaceLen);
+    const value = text(valuePtr, valueLen);
+    return Promise.resolve().then(() => options.promptHistoryStore.append(workspaceRoot, value, Number(timestampMs))).then((result) => {
+      options.emit?.("history.append", { workspaceRoot });
+      if (result === "duplicate") return 1;
+      if (result === "record_too_large") return 2;
+      return 0;
+    }).catch((error) => {
+      options.emit?.("history.append_error", { workspaceRoot, error });
+      return -1;
+    });
+  }
+
+  function promptHistoryClear(workspacePtr, workspaceLen) {
+    if (!options.promptHistoryStore?.clear) return -1;
+    const workspaceRoot = text(workspacePtr, workspaceLen);
+    return Promise.resolve().then(() => options.promptHistoryStore.clear(workspaceRoot)).then(() => {
+      options.emit?.("history.clear", { workspaceRoot });
+      return 0;
+    }).catch((error) => {
+      options.emit?.("history.clear_error", { workspaceRoot, error });
+      return -1;
+    });
+  }
+
+  function sessionLoad(idPtr, idLen, outPtr, outCap, revisionPtr, revisionCap, revisionLenOut) {
+    if (!options.sessionStore) return -1;
+    return Promise.resolve().then(() => options.sessionStore.load(text(idPtr, idLen))).then((record) => {
+      if (!record) return -2;
+      const value = record.bytes instanceof Uint8Array ? record.bytes : new Uint8Array(record.bytes);
+      const revision = encoder.encode(record.revision);
+      if (value.length > outCap || revision.length > revisionCap) return -3;
+      bytes(outPtr, value.length).set(value);
+      bytes(revisionPtr, revision.length).set(revision);
+      writeU32(revisionLenOut, revision.length);
+      return value.length;
+    }).catch(() => -1);
+  }
+
+  function sessionCommit(idPtr, idLen, valuePtr, valueLen, expectedPtr, expectedLen, revisionPtr, revisionCap, revisionLenOut) {
+    if (!options.sessionStore) return -1;
+    const id = text(idPtr, idLen);
+    const expectedRevision = expectedLen ? text(expectedPtr, expectedLen) : undefined;
+    return Promise.resolve().then(() => options.sessionStore.commit(id, bytes(valuePtr, valueLen).slice(), expectedRevision)).then((result) => {
+      const revision = encoder.encode(result.revision);
+      if (revision.length > revisionCap) return -1;
+      bytes(revisionPtr, revision.length).set(revision);
+      writeU32(revisionLenOut, revision.length);
+      return 0;
+    }).catch((error) => error?.code === "REIRIN_SESSION_REVISION_CONFLICT" ? -2 : -1);
+  }
+
+  function sessionList(outPtr, outCap) {
+    if (!options.sessionStore) return -1;
+    return Promise.resolve().then(() => options.sessionStore.list()).then((records) => {
+      const value = encoder.encode(JSON.stringify(records));
+      if (value.length > outCap) return -2;
+      bytes(outPtr, value.length).set(value);
+      return value.length;
+    }).catch(() => -1);
+  }
+
+  function sessionRemove(idPtr, idLen) {
+    if (!options.sessionStore) return -1;
+    return Promise.resolve().then(() => options.sessionStore.remove(text(idPtr, idLen))).then(() => 0).catch(() => -1);
+  }
+
+  function workspaceInfo(outPtr, outCap) {
+    if (!workspace.present) return -2;
+    if (!workspace.valid) return -4;
+    const output = checkedBytes(outPtr, outCap);
+    if (!output) return -4;
+    if (workspace.encoded.length > outCap) return -3;
+    output.set(workspace.encoded);
+    return workspace.encoded.length;
+  }
+
+  function workspaceExec(commandPtr, commandLen, timeoutMs, outputPtr, outputCap, resultPtr) {
+    if (!workspace.present) return Promise.resolve(-2);
+    if (!workspace.valid) return Promise.resolve(-4);
+    const commandBytes = checkedBytes(commandPtr, commandLen);
+    const output = checkedBytes(outputPtr, outputCap);
+    const resultBytes = checkedBytes(resultPtr, 32);
+    if (!commandBytes || !output || !resultBytes || commandLen > workspaceCommandLimit ||
+      outputCap > workspaceOutputLimit || !Number.isInteger(timeoutMs) ||
+      timeoutMs < 1 || timeoutMs > 30_000) return Promise.resolve(-4);
+    let command;
+    try {
+      command = strictDecoder.decode(commandBytes);
+    } catch {
+      return Promise.resolve(-4);
+    }
+    if (command.includes("\0")) return Promise.resolve(-4);
+
+    const controller = new AbortController();
+    let resolveAbort;
+    const aborted = new Promise((resolve) => { resolveAbort = resolve; });
+    const state = {
+      controller,
+      status: null,
+      abort(status) {
+        if (this.status !== null) return;
+        this.status = status;
+        resolveAbort(status);
+        controller.abort(new DOMException(
+          status === -5 ? "workspace command timed out" : "workspace command aborted",
+          status === -5 ? "TimeoutError" : "AbortError",
+        ));
+      },
+    };
+    workspaceExecs.add(state);
+    const timer = setTimeout(() => state.abort(-5), timeoutMs);
+    const execution = Promise.resolve().then(() => workspace.adapter.exec({
+      command,
+      cwd: workspace.info.cwd,
+      signal: controller.signal,
+      timeoutMs,
+      outputLimitBytes: workspaceOutputLimit,
+    })).then((value) => {
+      if (state.status !== null) return state.status;
+      if (!value || !Number.isInteger(value.exitCode) || value.exitCode < -0x80000000 ||
+        value.exitCode > 0x7fffffff || typeof value.stdout !== "string" ||
+        typeof value.stderr !== "string") return -1;
+      const stdout = encoder.encode(value.stdout);
+      const stderr = encoder.encode(value.stderr);
+      if (stdout.length > 0xffffffff || stderr.length > 0xffffffff) return -1;
+
+      let stdoutCap = stdout.length;
+      let stderrCap = stderr.length;
+      if (stdout.length + stderr.length > outputCap) {
+        stdoutCap = Math.min(stdout.length, Math.ceil(outputCap / 2));
+        stderrCap = Math.min(stderr.length, Math.floor(outputCap / 2));
+        let remaining = outputCap - stdoutCap - stderrCap;
+        const stdoutExtra = Math.min(remaining, stdout.length - stdoutCap);
+        stdoutCap += stdoutExtra;
+        remaining -= stdoutExtra;
+        stderrCap += Math.min(remaining, stderr.length - stderrCap);
+      }
+      const stdoutPreview = utf8Prefix(stdout, stdoutCap);
+      const stderrPreview = utf8Prefix(stderr, stderrCap);
+      output.set(stdoutPreview, 0);
+      output.set(stderrPreview, stdoutPreview.length);
+      const copied = stdoutPreview.length + stderrPreview.length;
+      const view = new DataView(memory().buffer, resultPtr, 32);
+      view.setInt32(0, value.exitCode, true);
+      view.setUint32(4, 0, true);
+      view.setUint32(8, stdoutPreview.length, true);
+      view.setUint32(12, stdout.length, true);
+      view.setUint32(16, stdoutPreview.length, true);
+      view.setUint32(20, stderrPreview.length, true);
+      view.setUint32(24, stderr.length, true);
+      view.setUint32(28, copied < stdout.length + stderr.length ? 1 : 0, true);
+      return 0;
+    }).catch((error) => {
+      if (state.status !== null) return state.status;
+      if (error?.name === "TimeoutError") return -5;
+      if (error?.name === "AbortError") return -3;
+      return -1;
+    });
+    return Promise.race([execution, aborted]).finally(() => {
+      clearTimeout(timer);
+      workspaceExecs.delete(state);
+    });
+  }
+
+  function abortHostEffects() {
+    pendingHostToolResult = null;
+    streams.forEach((state) => state.controller.abort(abortReason));
+    httpRequests.forEach((controller) => controller.abort(abortReason));
+    workspaceExecs.forEach((state) => state.abort(-3));
+  }
+
+  const unavailable = () => 52;
+  const wasi = {
+    args_sizes_get(count, size) { if (options.traceWasi) console.error("wasi args_sizes_get"); writeU32(count, args.length); writeU32(size, args.reduce((n, v) => n + encoder.encode(v).length + 1, 0)); return 0; },
+    args_get(ptrs, data) { if (options.traceWasi) console.error("wasi args_get"); writeVector(args, ptrs, data); return 0; },
+    environ_sizes_get(count, size) { if (options.traceWasi) console.error("wasi environ_sizes_get"); writeU32(count, env.length); writeU32(size, env.reduce((n, v) => n + encoder.encode(v).length + 1, 0)); return 0; },
+    environ_get(ptrs, data) { if (options.traceWasi) console.error("wasi environ_get"); writeVector(env, ptrs, data); return 0; },
+    fd_write: options.args?.[0] === "acp" ? new WebAssembly.Suspending(fdWrite) : fdWrite,
+    fd_read: new WebAssembly.Suspending(fdRead),
+    fd_close() { return 0; },
+    fd_fdstat_get(fd, out) {
+      if (options.traceWasi) console.error("wasi fd_fdstat_get", fd);
+      bytes(out, 24).fill(0);
+      const view = new DataView(memory().buffer);
+      view.setUint8(out, fd <= 2 ? 2 : 0);
+      view.setBigUint64(out + 8, 0xffffffffffffffffn, true);
+      view.setBigUint64(out + 16, 0xffffffffffffffffn, true);
+      return 0;
+    },
+    fd_filestat_get: unavailable,
+    fd_filestat_set_size: unavailable,
+    fd_filestat_set_times: unavailable,
+    fd_pread: unavailable,
+    fd_prestat_get() { return 8; },
+    fd_prestat_dir_name: unavailable,
+    fd_pwrite: unavailable,
+    fd_readdir: unavailable,
+    fd_seek() { return 29; },
+    fd_sync() { return 0; },
+    clock_res_get(_id, out) { if (options.traceWasi) console.error("wasi clock_res_get"); writeU64(out, 1000000n); return 0; },
+    clock_time_get(_id, _precision, out) { if (options.traceWasi) console.error("wasi clock_time_get"); writeU64(out, BigInt(Date.now()) * 1000000n); return 0; },
+    path_create_directory: unavailable,
+    path_filestat_get: unavailable,
+    path_filestat_set_times: unavailable,
+    path_link: unavailable,
+    path_open: unavailable,
+    path_readlink: unavailable,
+    path_remove_directory: unavailable,
+    path_rename: unavailable,
+    path_symlink: unavailable,
+    path_unlink_file: unavailable,
+    random_get(ptr, len) { crypto.getRandomValues(bytes(ptr, len)); return 0; },
+    poll_oneoff: new WebAssembly.Suspending(pollOneoff),
+    proc_exit(code) { if (options.traceWasi) console.error("wasi proc_exit", code); markExited(code); throw new WebAssembly.RuntimeError(`proc_exit(${code})`); },
+  };
+
+  const reirin = {
+    reirin_term_poll_input: new WebAssembly.Suspending(termPollInput),
+    reirin_clipboard_copy: new WebAssembly.Suspending(clipboardCopy),
+    reirin_prompt_history_available() { return options.promptHistoryStore ? 1 : 0; },
+    reirin_workspace_available() { return workspace.present ? 1 : 0; },
+    reirin_workspace_info: workspaceInfo,
+    reirin_workspace_exec: new WebAssembly.Suspending(workspaceExec),
+    reirin_http_stream_open: streamOpen,
+    reirin_http_stream_status: new WebAssembly.Suspending(streamStatus),
+    reirin_http_stream_next: new WebAssembly.Suspending(streamNext),
+    reirin_http_stream_close(handle) { const state = streams.get(handle); state?.controller.abort(abortReason); streams.delete(handle); },
+    reirin_http_request: new WebAssembly.Suspending(httpRequest),
+    reirin_host_tool_call: new WebAssembly.Suspending(hostToolCall),
+    reirin_host_tool_result_read(offset, ptr, cap) {
+      if (!pendingHostToolResult || offset < 0 || offset > pendingHostToolResult.length) return -1;
+      const chunk = pendingHostToolResult.subarray(offset, offset + cap);
+      bytes(ptr, chunk.length).set(chunk);
+      return chunk.length;
+    },
+    reirin_host_tool_result_release() { pendingHostToolResult = null; },
+    reirin_steering_take: steeringTake,
+    reirin_steering_close() { steeringOpen = false; clearSteering(); },
+    reirin_open_url: new WebAssembly.Suspending(openUrl),
+    reirin_oauth_session_load: new WebAssembly.Suspending(oauthSessionLoad),
+    reirin_oauth_session_commit: new WebAssembly.Suspending(oauthSessionCommit),
+    reirin_oauth_session_remove: new WebAssembly.Suspending(oauthSessionRemove),
+    reirin_config_get: new WebAssembly.Suspending(configGet),
+    reirin_config_set: new WebAssembly.Suspending(configSet),
+    reirin_prompt_history_load: new WebAssembly.Suspending(promptHistoryLoad),
+    reirin_prompt_history_append: new WebAssembly.Suspending(promptHistoryAppend),
+    reirin_prompt_history_clear: new WebAssembly.Suspending(promptHistoryClear),
+    reirin_session_load: new WebAssembly.Suspending(sessionLoad),
+    reirin_session_commit: new WebAssembly.Suspending(sessionCommit),
+    reirin_session_list: new WebAssembly.Suspending(sessionList),
+    reirin_session_remove: new WebAssembly.Suspending(sessionRemove),
+    reirin_term_size(cols, rows) {
+      const width = options.terminal?.cols || 80;
+      const height = options.terminal?.rows || 24;
+      new DataView(memory().buffer).setUint16(cols, width, true);
+      new DataView(memory().buffer).setUint16(rows, height, true);
+      options.emit?.("terminal.size", { cols: width, rows: height });
+    },
+  };
+
+  return {
+    imports: { wasi_snapshot_preview1: wasi, reirin }, exited,
+    setInstance(value) { instance = value; },
+    write(data) { stdin.push(typeof data === "string" ? encoder.encode(data) : data); },
+    wake() { stdin.wake(); },
+    closeStdin() { steeringOpen = false; clearSteering(); stdin.close(); },
+    openSteering() { clearSteering(); steeringOpen = true; },
+    steer: queueSteering,
+    closeSteering() { steeringOpen = false; clearSteering(); },
+    abortHostEffects,
+    abort(error) {
+      aborted = true;
+      outputError = error;
+      coreOutput?.close();
+      abortHostEffects();
+      stdin.close();
+      markExited(130);
+    },
+    markExited,
+    get aborted() { return aborted; },
+    get exitCode() { return exitCode; },
+    get error() { return outputError; },
+    setLineHandler(handler) {
+      coreOutput = new CoreOutput(handler);
+      options.stdout = (chunk) => coreOutput.write(chunk);
+    },
+    finishOutput() { coreOutput?.finish(); },
+  };
+}
+
+async function instantiate(options) {
+  if (!supportsJspi()) throw new Error("reirin WebAssembly requires JSPI (Chrome or Edge 137+)");
+  const runtime = createRuntime({ fetch: globalThis.fetch.bind(globalThis), ...options });
+  const module = await loadModule(options.wasm);
+  const instance = await WebAssembly.instantiate(module, runtime.imports);
+  runtime.setInstance(instance);
+  const start = WebAssembly.promising(instance.exports._start);
+  start().then(
+    () => {
+      runtime.setInstance(null);
+      try { runtime.finishOutput(); runtime.markExited(0); }
+      catch (error) { runtime.abort(error); }
+    },
+    (error) => {
+      runtime.setInstance(null);
+      if (options.args?.[0] === "acp" && !String(error).includes("proc_exit")) runtime.abort(error);
+      else {
+        if (!String(error).includes("proc_exit")) {
+          runtime.abortHostEffects();
+          console.error(error);
+        }
+        runtime.markExited(runtime.aborted ? 130 : 1);
+      }
+    },
+  );
+  return runtime;
+}
+
+export async function createReirinTerminal(options) {
+  if (!options?.terminal) throw new TypeError("terminal is required");
+  const emit = (type, detail = {}) => {
+    try { options.onEvent?.({ type, timestamp: performance.now(), ...detail }); } catch {}
+  };
+  let resolveInteractive;
+  let rejectInteractive;
+  let interactiveScheduled = false;
+  const interactive = new Promise((resolve, reject) => {
+    resolveInteractive = resolve;
+    rejectInteractive = reject;
+  });
+  const stdout = (bytes) => options.terminal.write(bytes);
+  const onTerminalPoll = () => {
+    if (interactiveScheduled) return;
+    interactiveScheduled = true;
+    queueMicrotask(async () => {
+      try {
+        await options.terminal.drain?.();
+        resolveInteractive();
+      } catch (error) {
+        rejectInteractive(error);
+      }
+    });
+  };
+  emit("runtime.start", { surface: "terminal" });
+  // Settings are available for the first frame, before the ACP connection.
+  // Credentials never enter WASI; the JavaScript transport attaches them.
+  let providerSettings;
+  let credentials = options.credentials;
+  if (options.providers !== undefined) {
+    const provider = normalizeProviderSettings(options);
+    providerSettings = provider.settings;
+    credentials = provider.credentials;
+  }
+  const args = [
+    ...wasmHostArgs({ providerSettings, effort: normalizeEffort(options.effort), fast: normalizeFast(options.fast) }),
+    ...(options.args ?? []),
+  ];
+  const runtime = await instantiate({ ...options, args, credentials, emit, stdout, onTerminalPoll });
+  runtime.exited.then((code) => {
+    if (!interactiveScheduled) rejectInteractive(new Error(`reirin terminal exited with code ${code} before becoming interactive`));
+  });
+  emit("runtime.ready", { surface: "terminal" });
+  const interruptKey = options.interruptKey ?? "\x03";
+  const forwardData = (data) => {
+    if (interruptKey && data.includes(interruptKey)) runtime.abortHostEffects();
+    runtime.write(data);
+  };
+  const signalResize = () => {
+    emit("terminal.resize", { cols: options.terminal.cols, rows: options.terminal.rows });
+    runtime.wake();
+  };
+  let unsubscribeData;
+  let unsubscribeKeyData;
+  let unsubscribeResize;
+  let subscriptionsReleased = false;
+  const releaseSubscriptions = () => {
+    if (subscriptionsReleased) return;
+    subscriptionsReleased = true;
+    try { unsubscribeData?.(); } catch (error) { emit("terminal.cleanup_error", { source: "data", error }); }
+    try { unsubscribeKeyData?.(); } catch (error) { emit("terminal.cleanup_error", { source: "key_data", error }); }
+    try { unsubscribeResize?.(); } catch (error) { emit("terminal.cleanup_error", { source: "resize", error }); }
+  };
+  runtime.exited.then((code) => {
+    releaseSubscriptions();
+    emit("runtime.exit", { surface: "terminal", code });
+  });
+  try {
+    unsubscribeData = options.terminal.onData(forwardData);
+    unsubscribeKeyData = options.terminal.onKeyData?.(forwardData);
+    unsubscribeResize = options.terminal.onResize(signalResize);
+  } catch (error) {
+    // The rejected factory never transfers this promise to a caller.
+    interactive.catch(() => {});
+    releaseSubscriptions();
+    runtime.abort();
+    throw error;
+  }
+  return {
+    interactive,
+    exited: runtime.exited,
+    write(data) {
+      if (interruptKey && typeof data === "string" && data.includes(interruptKey)) runtime.abortHostEffects();
+      runtime.write(data);
+    },
+    resize: signalResize,
+    abort() { releaseSubscriptions(); runtime.abort(); },
+  };
+}
+
+function normalizePromptInput(input) {
+  if (typeof input === "string") return [{ type: "text", text: input }];
+  if (!Array.isArray(input)) throw new TypeError("prompt input must be a string or an array of prompt blocks");
+  let imageCount = 0;
+  let imageBytes = 0;
+  return input.map((block, index) => {
+    if (!block || typeof block !== "object") throw new TypeError(`prompt block ${index} must be an object`);
+    if (block.type === "image") {
+      if (typeof block.data !== "string" || block.data.length === 0) {
+        throw new TypeError(`image prompt block ${index} requires base64 data`);
+      }
+      if (typeof block.mimeType !== "string" || block.mimeType.length === 0 || block.mimeType.length > 128) {
+        throw new TypeError(`image prompt block ${index} requires a mimeType`);
+      }
+      if (block.data.length > maxPromptImageDataBytes) {
+        throw new RangeError(`image prompt block ${index} exceeds the ${maxPromptImageDataBytes} byte per-image libreirin limit`);
+      }
+      imageCount += 1;
+      if (imageCount > maxPromptImages) {
+        throw new RangeError(`prompt cannot contain more than ${maxPromptImages} images`);
+      }
+      imageBytes += block.data.length;
+      if (imageBytes > maxPromptImagesBytes) {
+        throw new RangeError(`prompt images exceed the ${maxPromptImagesBytes} byte libreirin frame limit`);
+      }
+      return { type: "image", data: block.data, mimeType: block.mimeType };
+    }
+    if (block.type === "text") {
+      if (typeof block.text !== "string") throw new TypeError(`text prompt block ${index} requires text`);
+      return { type: "text", text: block.text };
+    }
+    if (block.type === "resource") {
+      const resource = block.resource || block;
+      if (typeof resource.uri !== "string") throw new TypeError(`resource prompt block ${index} requires uri`);
+      if (resource.text !== undefined && typeof resource.text !== "string") throw new TypeError(`resource prompt block ${index} text must be a string`);
+      return { type: "resource", resource: { uri: resource.uri, ...(resource.text === undefined ? {} : { text: resource.text }) } };
+    }
+    throw new TypeError(`unsupported prompt block type: ${String(block.type)}`);
+  });
+}
+
+function normalizeSteeringInput(input) {
+  const blocks = normalizePromptInput(input);
+  if (blocks.some((block) => block.type !== "text")) {
+    throw new TypeError("steering accepts only text blocks");
+  }
+  const text = blocks.map((block) => block.text).join("\n");
+  if (text.length === 0) throw new TypeError("steering text cannot be empty");
+  if (encoder.encode(text).length > maxSteeringMessageBytes) {
+    throw new RangeError(`steering text exceeds the ${maxSteeringMessageBytes} byte libreirin limit`);
+  }
+  return text;
+}
+
+function normalizeHostTools(value) {
+  if (value === undefined) return { descriptors: [], executors: new Map() };
+  if (!Array.isArray(value)) throw new TypeError("tools must be an array");
+  if (value.length > 64) throw new RangeError("tools cannot contain more than 64 entries");
+  const descriptors = [];
+  const executors = new Map();
+  const names = new Set();
+  for (const [index, tool] of value.entries()) {
+    if (!tool || typeof tool !== "object") throw new TypeError(`tool ${index} must be an object`);
+    const { name, description, inputSchema, execute } = tool;
+    if (typeof name !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(name)) {
+      throw new TypeError(`tool ${index} has an invalid name`);
+    }
+    if (names.has(name)) throw new TypeError(`duplicate tool name: ${name}`);
+    names.add(name);
+    if (typeof description !== "string") throw new TypeError(`tool ${name} requires a description`);
+    if (typeof execute !== "function") throw new TypeError(`tool ${name} requires execute()`);
+    if (!inputSchema || typeof inputSchema !== "object" || Array.isArray(inputSchema)) {
+      throw new TypeError(`tool ${name} requires an object inputSchema`);
+    }
+    let schema;
+    try { schema = JSON.parse(JSON.stringify(inputSchema)); } catch {
+      throw new TypeError(`tool ${name} inputSchema must be JSON-serializable`);
+    }
+    descriptors.push({ name, description, inputSchema: schema });
+    executors.set(name, execute);
+  }
+  return { descriptors, executors };
+}
+
+function normalizeInstructions(value) {
+  let instructions;
+  if (value === undefined) instructions = "";
+  else if (typeof value === "string") instructions = value;
+  if (Array.isArray(value) && value.every((entry) => typeof entry === "string")) {
+    instructions = value.filter(Boolean).join("\n\n");
+  }
+  if (instructions === undefined) {
+    throw new TypeError("instructions must be a string or an array of strings");
+  }
+  if (encoder.encode(instructions).length > maxInstructionsBytes) {
+    throw new RangeError(`instructions exceed the ${maxInstructionsBytes} byte libreirin limit`);
+  }
+  return instructions;
+}
+
+function hostToolContent(value) {
+  if (value?.type === "libreirin.tool-result") {
+    if (typeof value.text !== "string" || !Array.isArray(value.images) || value.images.length > 8) {
+      throw new TypeError("invalid typed tool result");
+    }
+    let imageBytes = 0;
+    const images = value.images.map((image) => {
+      if (image?.type !== "image" || typeof image.data !== "string" || typeof image.mimeType !== "string" || image.mimeType.length > 128 || image.data.length > 5 * 1024 * 1024) {
+        throw new TypeError("invalid tool image");
+      }
+      imageBytes += image.data.length;
+      if (imageBytes > 8 * 1024 * 1024) throw new RangeError("tool images exceed the result limit");
+      return { type: "image", data: image.data, mimeType: image.mimeType };
+    });
+    const content = JSON.stringify({ text: value.text, images });
+    if (new TextEncoder().encode(content).length > 8 * 1024 * 1024) throw new RangeError("typed tool result exceeds the result limit");
+    return { content, rich: true, isError: value.isError === true };
+  }
+  if (typeof value === "string") return { content: value, rich: false };
+  if (value === undefined) return { content: "null", rich: false };
+  const encoded = JSON.stringify(value);
+  return { content: encoded === undefined ? "null" : encoded, rich: false };
+}
+
+function checkpointBytes(value) {
+  if (value === undefined) return null;
+  if (value instanceof Uint8Array) return value.slice();
+  if (value instanceof ArrayBuffer) return new Uint8Array(value.slice(0));
+  if (ArrayBuffer.isView(value)) {
+    return new Uint8Array(value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength));
+  }
+  throw new TypeError("checkpoint must be an ArrayBuffer or typed array");
+}
+
+function bytesToBase64(value) {
+  let binary = "";
+  for (let offset = 0; offset < value.length; offset += 0x8000) {
+    binary += String.fromCharCode(...value.subarray(offset, offset + 0x8000));
+  }
+  return btoa(binary);
+}
+
+function base64ToBytes(value) {
+  const binary = atob(value);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
+  return bytes;
+}
+
+export async function createReirinAgent(options = {}) {
+  options = normalizeAgentOptions(options);
+  const hostTools = normalizeHostTools(options.tools);
+  const instructions = normalizeInstructions(options.instructions);
+  const initialCheckpoint = checkpointBytes(options.checkpoint);
+  const pending = new Map();
+  let nextId = 1;
+  let sessionId = null;
+  let activeTurn = null;
+  let closing = false;
+  const isCurrentTurn = (turn) => turn && activeTurn === turn && !turn.cancelled && !closing;
+  const emit = (type, detail = {}) => {
+    try { options.onEvent?.({ type, timestamp: performance.now(), ...detail }); } catch {}
+  };
+  const hostFetch = options.fetch ?? globalThis.fetch?.bind(globalThis);
+  const transportFetch = async (input, init = {}) => {
+    const method = String(init.method ?? input?.method ?? "GET").toUpperCase();
+    let endpoint = String(input?.url ?? input);
+    try {
+      const url = new URL(endpoint);
+      endpoint = `${url.origin}${url.pathname}`;
+    } catch {}
+    for (let attemptIndex = 0; attemptIndex < 2; attemptIndex++) {
+      const startedAt = performance.now();
+      const attempt = activeTurn ? ++activeTurn.transportAttempts : attemptIndex + 1;
+      if (activeTurn) {
+        activeTurn.transportBytes = 0;
+        activeTurn.lastTransportActivityAt = null;
+      }
+      emit("transport.start", { attempt, method, endpoint, model: options.model });
+      try {
+        if (activeTurn?.cancelled) {
+          runtime.abortHostEffects();
+          throw new DOMException("Aborted", "AbortError");
+        }
+        if (!hostFetch) throw new TypeError("fetch is unavailable");
+        const response = await hostFetch(input, init);
+        const headers = response.headers;
+        emit("transport.response", {
+          attempt,
+          status: response.status,
+          elapsedMs: performance.now() - startedAt,
+          requestId: headers.get("x-request-id") ?? headers.get("request-id"),
+          model: options.model,
+        });
+        return response;
+      } catch (error) {
+        const errorName = error instanceof Error ? error.name : "Error";
+        const elapsedMs = performance.now() - startedAt;
+        emit("transport.error", { attempt, elapsedMs, error: errorName });
+        if (init.signal?.aborted) throw new DOMException("Aborted", "AbortError");
+        if (attemptIndex === 1) throw error;
+        emit("transport.retry", {
+          attempt,
+          nextAttempt: attempt + 1,
+          elapsedMs,
+          error: errorName,
+        });
+        if (init.signal?.aborted) throw new DOMException("Aborted", "AbortError");
+      }
+    }
+    throw new Error("transport retry exhausted");
+  };
+  const executeHostTool = async (name, input, requestedSessionId) => {
+    const execute = hostTools.executors.get(name);
+    const turn = requestedSessionId === undefined || requestedSessionId === sessionId
+      ? activeTurn
+      : null;
+    if (!isCurrentTurn(turn)) return { content: "", isError: true, cancelled: true };
+    const controller = new AbortController();
+    turn.toolControllers.add(controller);
+    let onAbort;
+    const aborted = new Promise((resolve) => { onAbort = () => resolve(); });
+    controller.signal.addEventListener("abort", onAbort, { once: true });
+    let content = "";
+    let rich = false;
+    let isError = false;
+    try {
+      if (!execute) throw new Error(`unknown host tool: ${String(name)}`);
+      const execution = Promise.resolve().then(() => {
+        if (controller.signal.aborted || !isCurrentTurn(turn)) return;
+        return execute(input, { signal: controller.signal });
+      });
+      const value = await Promise.race([execution, aborted]);
+      if (!controller.signal.aborted) {
+        const normalized = hostToolContent(value);
+        content = normalized.content;
+        rich = normalized.rich;
+        isError = normalized.isError === true;
+      }
+    } catch (error) {
+      isError = true;
+      if (error?.toolResult?.type === "libreirin.tool-result") {
+        try {
+          const normalized = hostToolContent(error.toolResult);
+          content = normalized.content;
+          rich = normalized.rich;
+        } catch {
+          content = error instanceof Error ? error.message : String(error);
+        }
+      } else {
+        content = error instanceof Error ? error.message : String(error);
+      }
+    } finally {
+      controller.signal.removeEventListener("abort", onAbort);
+      turn.toolControllers.delete(controller);
+    }
+    return { content, isError, rich, cancelled: controller.signal.aborted || !isCurrentTurn(turn) };
+  };
+  emit("runtime.start");
+  const runtimeOptions = {
+    ...options,
+    fetch: transportFetch,
+    hostToolExecutor: executeHostTool,
+    onTransportChunk(byteLength) {
+      const turn = activeTurn;
+      if (!isCurrentTurn(turn) || !Number.isSafeInteger(byteLength) || byteLength <= 0) return;
+      turn.transportBytes += byteLength;
+      const now = performance.now();
+      if (turn.lastTransportActivityAt !== null && now - turn.lastTransportActivityAt < transportActivityIntervalMs) return;
+      turn.lastTransportActivityAt = now;
+      emit("transport.activity", {
+        attempt: turn.transportAttempts,
+        chunkBytes: byteLength,
+        totalBytes: turn.transportBytes,
+      });
+    },
+  };
+  const runtime = options.runtimeFactory
+    ? await options.runtimeFactory(runtimeOptions)
+    : await instantiate({ ...runtimeOptions, args: ["acp", ...wasmHostArgs(options)] });
+  emit("runtime.ready");
+  const send = (message) => {
+    if (closing) throw new Error("reirin agent is closing");
+    emit("acp.send", { message });
+    runtime.write(`${JSON.stringify(message)}\n`);
+  };
+  const request = (method, params = {}) => new Promise((resolve, reject) => {
+    const id = nextId++;
+    pending.set(id, { resolve, reject });
+    try { send({ jsonrpc: "2.0", id, method, params }); } catch (error) { pending.delete(id); reject(error); }
+  });
+  runtime.exited.then((code) => {
+    emit("runtime.exit", { code });
+    closing = true;
+    const error = runtime.error ?? new Error(`reirin-core exited with code ${code} before completing the ACP request`);
+    for (const waiter of pending.values()) waiter.reject(error);
+    pending.clear();
+  });
+  runtime.setLineHandler((message, size) => {
+    emit("acp.receive", { message });
+    if (message.method === "session/update") {
+      if (message.params.sessionId === sessionId) return activeTurn?.push(message.params.update, size);
+      return;
+    }
+    void handleControlMessage(message).catch((error) => runtime.abort(error));
+  });
+  async function handleControlMessage(message) {
+    if (message.method === "session/request_permission") {
+      const turn = activeTurn;
+      if (!isCurrentTurn(turn)) return;
+      emit("permission.request", { request: message.params });
+      if (!isCurrentTurn(turn)) return;
+      let optionId = null;
+      try { optionId = await options.onPermission?.(message.params); } catch {}
+      if (!isCurrentTurn(turn)) return;
+      emit("permission.resolve", { optionId });
+      if (!isCurrentTurn(turn)) return;
+      send({ jsonrpc: "2.0", id: message.id, result: optionId ? { outcome: { outcome: "selected", optionId } } : { outcome: { outcome: "cancelled" } } });
+      return;
+    }
+    if (message.method === "libreirin/tool_call") {
+      const { content, isError, rich, cancelled } = await executeHostTool(
+        message.params?.name,
+        message.params?.input,
+        message.params?.sessionId,
+      );
+      if (cancelled || closing) return;
+      const response = { jsonrpc: "2.0", id: message.id, result: { content, isError, ...(rich ? { contentType: "rich" } : {}) } };
+      if (encoder.encode(JSON.stringify(response)).length + 1 > 8 * 1024 * 1024) {
+        response.result = { content: "Host tool result exceeded the response frame limit", isError: true };
+      }
+      send(response);
+      return;
+    }
+    const waiter = pending.get(message.id); if (!waiter) return; pending.delete(message.id);
+    if (message.error) waiter.reject(new Error(message.error.message)); else waiter.resolve(message.result);
+  }
+  try {
+    await request("initialize", {
+      protocolVersion: 1,
+      clientCapabilities: {
+        ...(hostTools.descriptors.length || instructions
+          ? { libreirin: { tools: hostTools.descriptors, instructions } }
+          : {}),
+      },
+    });
+
+    const sessionResult = await request("libreirin/new");
+    sessionId = sessionResult.sessionId;
+    if (initialCheckpoint) {
+      await request("libreirin/restore", {
+        sessionId,
+        checkpoint: bytesToBase64(initialCheckpoint),
+      });
+    }
+  } catch (error) {
+    closing = true;
+    try { runtime.abortHostEffects(); } catch {}
+    try { runtime.closeStdin(); } catch {}
+    try { await runtime.exited; } catch {}
+    throw agentBootstrapError(error);
+  }
+
+  const agent = {
+    prompt(input, promptOptions = {}) {
+      if (closing) throw new Error("reirin agent is closed");
+      if (activeTurn) throw new Error("a prompt is already in progress for this session");
+      return normalizeTurn(startTurn(input, promptOptions));
+    },
+    async checkpoint() {
+      if (closing) throw new Error("reirin agent is closed");
+      if (activeTurn) throw new Error("cannot checkpoint while a prompt is active");
+      const response = await request("libreirin/checkpoint", { sessionId });
+      if (typeof response?.checkpoint !== "string") throw new Error("reirin returned an invalid checkpoint");
+      return base64ToBytes(response.checkpoint);
+    },
+    async close() {
+      if (closing) { await runtime.exited; return; }
+      const turn = activeTurn;
+      turn?.cancel();
+      if (turn) await turn.result.catch(() => {});
+      closing = true;
+      runtime.closeStdin();
+      await runtime.exited;
+    },
+  };
+  return agent;
+
+  function normalizeTurn(rawTurn) {
+    const toolNames = new Map();
+    const started = new Set();
+    const eventFor = (update) => {
+      if (update.sessionUpdate === "agent_message_chunk") {
+        const delta = update.content?.text;
+        if (!delta || delta.startsWith("[context]")) return null;
+        return { type: "text_delta", delta };
+      }
+      if (update.sessionUpdate === "agent_thought_chunk") {
+        const delta = update.content?.text;
+        return delta ? { type: "reasoning_delta", delta } : null;
+      }
+      if (update.sessionUpdate === "user_message_chunk" && update.content?.type === "text") {
+        return { type: "user_message", text: update.content.text };
+      }
+      if (update.sessionUpdate === "tool_call") {
+        toolNames.set(update.toolCallId, update.name || update.toolName || update.title || "tool");
+        if (started.has(update.toolCallId)) return null;
+        started.add(update.toolCallId);
+        return {
+          type: "tool_start",
+          id: update.toolCallId,
+          name: toolNames.get(update.toolCallId),
+          ...toolStartInput(update.rawInput),
+        };
+      }
+      if (update.sessionUpdate === "tool_call_update" &&
+        (update.status === "completed" || update.status === "failed")) {
+        const content = update.content?.find((entry) => entry.content?.type === "text")?.content?.text;
+        return {
+          type: "tool_end",
+          id: update.toolCallId,
+          name: toolNames.get(update.toolCallId) || "tool",
+          ...(content === undefined ? {} : { content }),
+          isError: update.status === "failed",
+        };
+      }
+      return null;
+    };
+    const result = rawTurn.result.then((value) => ({
+      stopReason: value.stopReason,
+      usage: normalizeTurnUsage(value.usage),
+    }));
+    void result.catch(() => {});
+    return {
+      cancel() { rawTurn.cancel(); },
+      steer(input) { return rawTurn.steer(normalizeSteeringInput(input)); },
+      [Symbol.asyncIterator]() {
+        const iterator = (async function* () {
+          for await (const update of rawTurn) {
+            const event = eventFor(update);
+            if (event) yield event;
+          }
+        })();
+        return {
+          next(value) { return iterator.next(value); },
+          return(value) { rawTurn.cancel(); return iterator.return(value); },
+          throw(error) { rawTurn.cancel(); return iterator.throw(error); },
+          [Symbol.asyncIterator]() { return this; },
+        };
+      },
+      result,
+    };
+  }
+
+  function normalizeTurnUsage(usage) {
+    const result = {};
+    if (Number.isSafeInteger(usage?.inputTokens)) result.inputTokens = usage.inputTokens;
+    if (Number.isSafeInteger(usage?.outputTokens)) result.outputTokens = usage.outputTokens;
+    if (Number.isSafeInteger(usage?.cacheReadTokens)) result.cacheReadTokens = usage.cacheReadTokens;
+    if (Number.isSafeInteger(usage?.cacheWriteTokens)) result.cacheWriteTokens = usage.cacheWriteTokens;
+    if (Number.isSafeInteger(usage?.reasoningTokens)) result.reasoningTokens = usage.reasoningTokens;
+    return result;
+  }
+
+  // The input object rides the event when it fits the preview budget; larger
+  // inputs become a bounded JSON prefix plus an explicit marker.
+  function toolStartInput(rawInput) {
+    if (rawInput === undefined || rawInput === null) return {};
+    const serialized = JSON.stringify(rawInput);
+    if (serialized === undefined) return {};
+    const bytes = encoder.encode(serialized);
+    if (bytes.length <= maxToolStartInputBytes) return { input: rawInput };
+    return { inputTruncated: true, inputPreview: decoder.decode(utf8Prefix(bytes, maxToolStartInputBytes)) };
+  }
+
+  function startTurn(input, promptOptions) {
+    const prompt = normalizePromptInput(input);
+    if (encoder.encode(JSON.stringify({ sessionId: "", prompt })).length + promptFrameEnvelopeBytes > maxPromptFrameBytes) {
+      throw new RangeError(`prompt exceeds the ${maxPromptFrameBytes} byte libreirin frame limit`);
+    }
+    const signal = promptOptions.signal;
+    if (signal !== undefined && (typeof signal?.addEventListener !== "function" || typeof signal?.removeEventListener !== "function")) throw new TypeError("prompt signal must be an AbortSignal");
+    const queue = [];
+    const waiters = [];
+    let queuedBytes = 0;
+    let resumeOutput;
+    let iteratorTaken = false;
+    let terminalError;
+    let reportedPressure = false;
+    let discardedBytes = 0;
+    const toolControllers = new Set();
+    let finished = false;
+    let cancelled = false;
+    const turn = {
+      push(update, size = encoder.encode(JSON.stringify(update)).length) {
+        if (cancelled || finished) { discardedBytes += size; return; }
+        if (size > maxCoreMessageBytes) throw new RangeError("core output message exceeds 64 MiB");
+        if (queue.length && (queue.length >= maxUnreadEvents || size > maxUnreadEventBytes - queuedBytes)) {
+          const capacity = new Promise((resolveCapacity) => { resumeOutput = resolveCapacity; });
+          if (!reportedPressure) {
+            reportedPressure = true;
+            emit("output.backpressure", { bufferedBytes: queuedBytes, bufferedEvents: queue.length });
+          }
+          return capacity.then(() => turn.push(update, size));
+        }
+        const waiter = waiters.shift();
+        if (waiter) waiter.resolve({ value: update, done: false });
+        else { queue.push({ update, size }); queuedBytes += size; }
+      },
+      toolControllers,
+      transportAttempts: 0,
+      transportBytes: 0,
+      lastTransportActivityAt: null,
+      get cancelled() { return cancelled; },
+      steer(text) {
+        if (finished || cancelled || activeTurn !== turn) {
+          return Promise.reject(new Error("no prompt is running"));
+        }
+        let accepted;
+        try {
+          if (typeof runtime.steer === "function") {
+            runtime.steer(text);
+            void turn.push({
+              sessionUpdate: "user_message_chunk",
+              content: { type: "text", text },
+            });
+            accepted = Promise.resolve();
+          } else {
+            accepted = request("libreirin/steer", { sessionId, text });
+          }
+        } catch (error) {
+          return Promise.reject(error);
+        }
+        return accepted;
+      },
+      cancel() {
+        if (finished || cancelled) return;
+        cancelled = true;
+        runtime.closeSteering?.();
+        resumeOutput?.();
+        resumeOutput = null;
+        send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
+        for (const controller of toolControllers) controller.abort();
+        runtime.abortHostEffects();
+      },
+      [Symbol.asyncIterator]() {
+        if (iteratorTaken) throw new Error("a turn has only one event consumer");
+        iteratorTaken = true;
+        return {
+          next() {
+            if (queue.length) {
+              const { update, size } = queue.shift();
+              queuedBytes -= size;
+              resumeOutput?.();
+              resumeOutput = null;
+              return Promise.resolve({ value: update, done: false });
+            }
+            if (terminalError) return Promise.reject(terminalError);
+            if (finished) return Promise.resolve({ done: true });
+            return new Promise((resolve, reject) => waiters.push({ resolve, reject }));
+          },
+          return() { turn.cancel(); return Promise.resolve({ done: true }); },
+        };
+      },
+    };
+    if (signal?.aborted) {
+      finished = true;
+      turn.result = Promise.resolve({ stopReason: "cancelled" });
+      return turn;
+    }
+    activeTurn = turn;
+    runtime.openSteering?.();
+    const abort = () => turn.cancel();
+    signal?.addEventListener("abort", abort, { once: true });
+    turn.result = request("session/prompt", { sessionId, prompt })
+      .then((response) => ({ stopReason: cancelled ? "cancelled" : response.stopReason, usage: response.usage }))
+      .catch((error) => {
+        if (error.message === "Cancelled") return { stopReason: "cancelled" };
+        terminalError = error;
+        throw error;
+      })
+      .finally(() => {
+        finished = true;
+        resumeOutput?.();
+        resumeOutput = null;
+        signal?.removeEventListener("abort", abort);
+        if (activeTurn === turn) activeTurn = null;
+        runtime.closeSteering?.();
+        toolControllers.clear();
+        if (discardedBytes) emit("output.discarded", { reason: "cancelled", bytes: discardedBytes });
+        for (const waiter of waiters.splice(0)) {
+          if (terminalError) waiter.reject(terminalError);
+          else waiter.resolve({ done: true });
+        }
+      });
+    if (signal?.aborted) turn.cancel();
+    void turn.result.catch(() => {});
+    return turn;
+  }
+}

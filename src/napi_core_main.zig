@@ -1,0 +1,1102 @@
+const std = @import("std");
+const mem_utils = @import("core/shared/mem_utils.zig");
+const build_options = @import("build_options");
+const acp_adapter = @import("core/host/acp.zig");
+const jsonrpc = @import("core/shared/jsonrpc.zig");
+const provider_set = @import("core/providers/provider_set.zig");
+const context_contract = @import("core/workspace/context_contract.zig");
+const io_mod = @import("core/shared/io.zig");
+const http_proxy = @import("http_proxy");
+const fetch_state = @import("napi_fetch_state.zig");
+const host_stream_provider = @import("providers/host_stream_provider.zig");
+const builtin_modes = @import("builtins/modes.zig");
+
+const c = @cImport({
+    @cInclude("node_api.h");
+});
+
+const Allocator = std.mem.Allocator;
+const max_drain_bytes = 1024 * 1024;
+const max_input_bytes = 8 * 1024 * 1024;
+const max_output_bytes = 8 * 1024 * 1024;
+const max_output_message_bytes = 64 * 1024 * 1024;
+const max_fetch_request_bytes = 8 * 1024 * 1024;
+const max_fetch_request_frame_bytes = std.base64.standard.Encoder.calcSize(max_fetch_request_bytes);
+const max_fetch_response_bytes = 8 * 1024 * 1024;
+const max_provider_settings_bytes = 1024 * 1024;
+// Matches types.ReasoningEffort.max_name_bytes.
+const max_effort_bytes = 64;
+const max_path_bytes = 16 * 1024;
+const max_active_runtimes = 64;
+const runtime_handle_type_tag = c.napi_type_tag{
+    .lower = 0x4c4942465852544d,
+    .upper = 0xa71d7c52e9314b08,
+};
+
+const ReadyNotifier = struct {
+    reader: ?c_int,
+    writer: c_int,
+
+    fn init() error{ReadyChannelFailed}!ReadyNotifier {
+        var pair: [2]c_int = undefined;
+        const flags = if (@import("builtin").os.tag == .macos) 0 else std.c.SOCK.CLOEXEC | std.c.SOCK.NONBLOCK;
+        const socket_type = std.c.SOCK.STREAM | flags;
+        if (std.c.socketpair(std.c.AF.UNIX, socket_type, 0, &pair) != 0) return error.ReadyChannelFailed;
+        errdefer for (pair) |fd| {
+            _ = std.c.close(fd);
+        };
+        // Darwin does not accept close-on-exec/nonblocking bits in socketpair's type.
+        if (flags == 0) for (pair) |fd| {
+            if (std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) != 0 or
+                std.c.fcntl(fd, std.c.F.SETFL, @as(c_int, @bitCast(std.c.O{ .NONBLOCK = true }))) != 0)
+                return error.ReadyChannelFailed;
+        };
+        return .{ .reader = pair[0], .writer = pair[1] };
+    }
+
+    fn notify(self: *ReadyNotifier) void {
+        const byte: u8 = 1;
+        while (true) {
+            const written = std.c.send(self.writer, &byte, 1, std.c.MSG.NOSIGNAL);
+            if (written == 1) return;
+            switch (std.posix.errno(written)) {
+                .INTR => continue,
+                // A full socket already has a wake pending; queue contents are authoritative.
+                .AGAIN => return,
+                else => {
+                    // Surface a broken notification channel as EOF instead of silently hanging.
+                    _ = std.c.shutdown(self.writer, std.c.SHUT.WR);
+                    return;
+                },
+            }
+        }
+    }
+
+    fn deinit(self: *ReadyNotifier) void {
+        if (self.reader) |fd| _ = std.c.close(fd);
+        _ = std.c.close(self.writer);
+    }
+};
+
+comptime {
+    if (build_options.napi_surface != .core) {
+        @compileError("libreirin N-API core requires -Dnapi-surface=core");
+    }
+}
+
+const InputQueue = struct {
+    mutex: std.Io.Mutex = .init,
+    wake: std.Io.Condition = .init,
+    bytes: std.ArrayList(u8) = .empty,
+    offset: usize = 0,
+    closed: bool = false,
+
+    fn read(self: *InputQueue, destination: []u8) usize {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        while (self.offset == self.bytes.items.len and !self.closed) {
+            self.wake.waitUncancelable(io, &self.mutex);
+        }
+        const available = self.bytes.items.len - self.offset;
+        if (available == 0) return 0;
+        const len = @min(destination.len, available);
+        @memcpy(destination[0..len], self.bytes.items[self.offset..][0..len]);
+        self.offset += len;
+        if (self.offset == self.bytes.items.len) {
+            self.bytes.clearRetainingCapacity();
+            self.offset = 0;
+        }
+        return len;
+    }
+
+    fn write(self: *InputQueue, alloc: Allocator, data: []const u8) !void {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.closed) return error.InputClosed;
+        const queued = self.bytes.items.len - self.offset;
+        if (data.len > max_input_bytes or queued > max_input_bytes - data.len) return error.InputQueueFull;
+        if (self.offset > 0) {
+            std.mem.copyForwards(u8, self.bytes.items[0..queued], self.bytes.items[self.offset..]);
+            self.bytes.items.len = queued;
+            self.offset = 0;
+        }
+        try self.bytes.appendSlice(alloc, data);
+        self.wake.signal(io);
+    }
+
+    fn close(self: *InputQueue) void {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        self.closed = true;
+        self.wake.broadcast(io);
+        self.mutex.unlock(io);
+    }
+
+    fn deinit(self: *InputQueue, alloc: Allocator) void {
+        self.bytes.deinit(alloc);
+    }
+};
+
+const OutputQueue = struct {
+    mutex: std.Io.Mutex = .init,
+    wake: std.Io.Condition = .init,
+    bytes: std.ArrayList(u8) = .empty,
+    offset: usize = 0,
+    ready: ?*ReadyNotifier = null,
+    closed: bool = false,
+    failed: bool = false,
+
+    fn write(self: *OutputQueue, alloc: Allocator, data: []const u8) !void {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        errdefer |err| if (err != error.OutputClosed) {
+            self.failed = true;
+            self.wake.broadcast(io);
+            self.ready.?.notify();
+        };
+        if (data.len > max_output_message_bytes) return error.OutputMessageTooLarge;
+        var written: usize = 0;
+        while (written < data.len) {
+            if (self.failed) return error.OutputFailed;
+            if (self.closed) return error.OutputClosed;
+            const queued = self.bytes.items.len - self.offset;
+            if (queued == max_output_bytes) {
+                self.wake.waitUncancelable(io, &self.mutex);
+                continue;
+            }
+            if (self.offset > 0) {
+                std.mem.copyForwards(u8, self.bytes.items[0..queued], self.bytes.items[self.offset..]);
+                self.bytes.items.len = queued;
+                self.offset = 0;
+            }
+            const len = @min(data.len - written, max_output_bytes - queued);
+            const needed = queued + len;
+            if (needed > self.bytes.capacity) {
+                const capacity = @min(max_output_bytes, @max(needed, self.bytes.capacity + self.bytes.capacity / 2 + 8));
+                try self.bytes.ensureTotalCapacityPrecise(alloc, capacity);
+            }
+            self.bytes.appendSliceAssumeCapacity(data[written..][0..len]);
+            written += len;
+            if (queued == 0) self.ready.?.notify();
+        }
+    }
+
+    fn drain(self: *OutputQueue, destination: []u8) usize {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const available_bytes = self.bytes.items.len - self.offset;
+        const len = @min(destination.len, available_bytes);
+        if (len == 0) return 0;
+        @memcpy(destination[0..len], self.bytes.items[self.offset..][0..len]);
+        self.offset += len;
+        if (self.offset == self.bytes.items.len) {
+            self.bytes.clearRetainingCapacity();
+            self.offset = 0;
+        }
+        self.wake.broadcast(io);
+        return len;
+    }
+
+    fn available(self: *OutputQueue) !usize {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.failed) return error.OutputFailed;
+        return self.bytes.items.len - self.offset;
+    }
+
+    fn close(self: *OutputQueue) void {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.closed = true;
+        self.wake.broadcast(io);
+    }
+
+    fn deinit(self: *OutputQueue, alloc: Allocator) void {
+        self.bytes.deinit(alloc);
+    }
+};
+
+const FetchBridge = struct {
+    mutex: std.Io.Mutex = .init,
+    wake: std.Io.Condition = .init,
+    request: std.ArrayList(u8) = .empty,
+    response: std.ArrayList(u8) = .empty,
+    response_offset: usize = 0,
+    phase: fetch_state.Phase = .idle,
+    next_handle: fetch_state.Handle = 1,
+    status: u16 = 0,
+    ready: ?*ReadyNotifier = null,
+
+    fn advance_handle(self: *FetchBridge) void {
+        self.next_handle = if (self.next_handle == std.math.maxInt(fetch_state.Handle))
+            0
+        else
+            self.next_handle + 1;
+    }
+
+    fn open(raw: ?*anyopaque, method: []const u8, url: []const u8, headers: []const u8, body: []const u8) !i32 {
+        const self: *FetchBridge = @ptrCast(@alignCast(raw.?));
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.next_handle == 0) return error.HostStreamUnavailable;
+        const handle = self.next_handle;
+        const decision = fetch_state.decide(self.phase, .{ .open = handle });
+        switch (decision.action) {
+            .unavailable, .shutting_down => return error.HostStreamUnavailable,
+            .applied => {},
+            else => unreachable,
+        }
+        if (body.len > max_fetch_request_bytes or method.len > max_fetch_request_bytes or
+            url.len > max_fetch_request_bytes or headers.len > max_fetch_request_bytes)
+            return error.HostStreamBackpressure;
+        var request: struct {
+            handle: fetch_state.Handle,
+            method: []const u8,
+            url: []const u8,
+            headers: []const u8,
+            body: []const u8,
+        } = .{
+            .handle = handle,
+            .method = method,
+            .url = url,
+            .headers = headers,
+            .body = "",
+        };
+        var metadata: std.Io.Writer.Discarding = .init(&.{});
+        try std.json.Stringify.value(request, .{}, &metadata.writer);
+        // Charge raw bytes and JSON metadata before the bridge's base64 expansion.
+        if (metadata.fullCount() > max_fetch_request_bytes - body.len) return error.HostStreamBackpressure;
+        var writer: std.Io.Writer.Allocating = .init(std.heap.c_allocator);
+        defer mem_utils.deinitWriter(&writer);
+        const encoded_body = std.base64.standard.Encoder.calcSize(body.len);
+        const body_base64 = try std.heap.c_allocator.alloc(u8, encoded_body);
+        defer mem_utils.free(std.heap.c_allocator, body_base64);
+        _ = std.base64.standard.Encoder.encode(body_base64, body);
+        request.body = body_base64;
+        try std.json.Stringify.value(request, .{}, &writer.writer);
+        const bytes = writer.writer.buffered();
+        if (bytes.len > max_fetch_request_frame_bytes) return error.HostStreamBackpressure;
+        try self.request.appendSlice(std.heap.c_allocator, bytes);
+        self.phase = decision.phase;
+        self.advance_handle();
+        self.wake.broadcast(io);
+        self.ready.?.notify();
+        return handle;
+    }
+
+    fn statusFn(raw: ?*anyopaque, handle: i32, status_out: *u16) i32 {
+        const self: *FetchBridge = @ptrCast(@alignCast(raw.?));
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        while (true) switch (self.phase) {
+            .request_pending, .awaiting_response => |active| {
+                if (active != handle) return -2;
+                self.wake.waitUncancelable(io, &self.mutex);
+            },
+            .streaming => |active| {
+                if (active != handle) return -2;
+                status_out.* = self.status;
+                return 1;
+            },
+            .terminal => |terminal| {
+                if (terminal.handle != handle) return -2;
+                return switch (terminal.kind) {
+                    .success => result: {
+                        status_out.* = self.status;
+                        break :result 1;
+                    },
+                    .failure => -1,
+                    .aborted => -2,
+                };
+            },
+            else => return -2,
+        };
+    }
+
+    fn next(raw: ?*anyopaque, handle: i32, out: []u8) i32 {
+        const self: *FetchBridge = @ptrCast(@alignCast(raw.?));
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        while (true) {
+            const terminal_kind: ?fetch_state.TerminalKind = switch (self.phase) {
+                .streaming => |active| if (active == handle) null else return -2,
+                .terminal => |terminal| if (terminal.handle == handle) terminal.kind else return -2,
+                else => return -2,
+            };
+            if (terminal_kind) |kind| switch (kind) {
+                .failure => return -1,
+                .aborted => return -2,
+                .success => {},
+            };
+            const available = self.response.items.len - self.response_offset;
+            if (available > 0) {
+                const len = @min(out.len, available);
+                @memcpy(out[0..len], self.response.items[self.response_offset..][0..len]);
+                self.response_offset += len;
+                self.wake.broadcast(io);
+                return @intCast(len);
+            }
+            self.response.clearRetainingCapacity();
+            self.response_offset = 0;
+            if (terminal_kind != null) return 0;
+            self.wake.waitUncancelable(io, &self.mutex);
+        }
+    }
+
+    fn close(raw: ?*anyopaque, handle: i32) void {
+        const self: *FetchBridge = @ptrCast(@alignCast(raw.?));
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const decision = fetch_state.decide(self.phase, .{ .close = handle });
+        if (decision.action == .stale) return;
+        self.request.clearRetainingCapacity();
+        self.phase = decision.phase;
+        self.response.clearRetainingCapacity();
+        self.response_offset = 0;
+        self.wake.broadcast(io);
+        self.ready.?.notify();
+    }
+
+    fn startResponse(self: *FetchBridge, handle: fetch_state.Handle, status: u16) FetchOperationResult {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const decision = fetch_state.decide(self.phase, .{ .start = handle });
+        if (decision.action == .stale) return .stale;
+        self.status = status;
+        self.phase = decision.phase;
+        self.wake.broadcast(io);
+        return .applied;
+    }
+
+    fn pushResponse(self: *FetchBridge, handle: fetch_state.Handle, data: []const u8) !FetchOperationResult {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const decision = fetch_state.decide(self.phase, .{ .push = handle });
+        if (decision.action == .stale) return .stale;
+        const queued = self.response.items.len - self.response_offset;
+        if (data.len > max_fetch_response_bytes or queued > max_fetch_response_bytes - data.len) return .backpressure;
+        if (self.response_offset > 0) {
+            std.mem.copyForwards(u8, self.response.items[0..queued], self.response.items[self.response_offset..]);
+            self.response.items.len = queued;
+            self.response_offset = 0;
+        }
+        try self.response.appendSlice(std.heap.c_allocator, data);
+        self.wake.broadcast(io);
+        return .applied;
+    }
+
+    fn finishResponse(self: *FetchBridge, handle: fetch_state.Handle) FetchOperationResult {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const decision = fetch_state.decide(self.phase, .{ .finish = handle });
+        if (decision.action == .stale) return .stale;
+        self.phase = decision.phase;
+        self.wake.broadcast(io);
+        return .applied;
+    }
+
+    fn failResponse(self: *FetchBridge, handle: fetch_state.Handle) FetchOperationResult {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const decision = fetch_state.decide(self.phase, .{ .fail = handle });
+        if (decision.action == .stale) return .stale;
+        self.phase = decision.phase;
+        self.wake.broadcast(io);
+        return .applied;
+    }
+
+    fn is_active(self: *FetchBridge, handle: fetch_state.Handle) bool {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return fetch_state.is_active(self.phase, handle);
+    }
+
+    fn abort(self: *FetchBridge) void {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const decision = fetch_state.decide(self.phase, .cancel);
+        self.request.clearRetainingCapacity();
+        self.phase = decision.phase;
+        self.wake.broadcast(io);
+    }
+
+    fn shutdown(self: *FetchBridge) void {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const decision = fetch_state.decide(self.phase, .shutdown);
+        self.request.clearRetainingCapacity();
+        self.phase = decision.phase;
+        self.wake.broadcast(io);
+    }
+
+    fn deinit(self: *FetchBridge) void {
+        self.request.deinit(std.heap.c_allocator);
+        self.response.deinit(std.heap.c_allocator);
+    }
+};
+
+const FetchOperationResult = enum(u8) {
+    stale = 0,
+    applied = 1,
+    backpressure = 2,
+};
+
+const Runtime = struct {
+    alloc: Allocator,
+    fetch: FetchBridge = .{},
+    host: host_stream_provider.Host = undefined,
+    input: InputQueue = .{},
+    output: OutputQueue = .{},
+    /// Settings-shaped provider JSON (`providers`, `model`, optional
+    /// `search_model`/`vision_model`). Secrets stay in the JavaScript host.
+    provider_settings: []u8,
+    effort: ?[]u8,
+    fast: ?bool,
+    home: []u8,
+    workspace_root: []u8,
+    ready: ReadyNotifier,
+    thread: std.Thread,
+    exited: std.atomic.Value(bool) = .init(false),
+    exit_code: std.atomic.Value(u8) = .init(0),
+
+    fn readInput(context: ?*anyopaque, destination: []u8) usize {
+        const self: *Runtime = @ptrCast(@alignCast(context.?));
+        return self.input.read(destination);
+    }
+
+    fn writeOutput(context: ?*anyopaque, bytes: []const u8) !void {
+        const self: *Runtime = @ptrCast(@alignCast(context.?));
+        self.output.write(self.alloc, bytes) catch |err| {
+            if (err != error.OutputClosed) {
+                self.exit_code.store(1, .seq_cst);
+                self.input.close();
+                self.fetch.shutdown();
+                self.ready.notify();
+            }
+            return err;
+        };
+    }
+
+    fn run(self: *Runtime) void {
+        const providers = provider_set.Set{
+            .host_configured = self.host.factory(),
+            .host_settings_json = self.provider_settings,
+        };
+        acp_adapter.runRestrictedWithTransport(
+            self.alloc,
+            .{
+                .auth_mode = .host_managed,
+                .default_model = "",
+                .default_agent_step_limit = 64,
+                .gateway_retry_count = 0,
+                .gateway_chat_url = "",
+                .gateway_models_path = "",
+                .provider_set = providers,
+                .prompt_policy = .{ .system_prompt = "" },
+                .ignored_list_entries = &.{},
+                .max_list_entries = 0,
+                .max_read_file_bytes = 0,
+                .max_read_file_lines = 0,
+                .max_read_file_line_len = 0,
+                .max_command_output_bytes = 0,
+                .max_tool_result_bytes = 64 * 1024,
+                .context_registry = .{ .default_provider = context_contract.empty_provider },
+                .mode_registry = builtin_modes.registry,
+                .effort_override = self.effort,
+                .fast_override = self.fast,
+                .home_override = self.home,
+                .workspace_root_override = self.workspace_root,
+                .allow_acp_mcp = false,
+                .allow_native_tools = false,
+                .minimal_kernel = true,
+            },
+            jsonrpc.Reader.initCallback(self, Runtime.readInput),
+            jsonrpc.Writer.initCallback(self, Runtime.writeOutput),
+        ) catch {
+            self.exit_code.store(1, .seq_cst);
+        };
+        self.exited.store(true, .seq_cst);
+        self.ready.notify();
+    }
+
+    fn closeInput(self: *Runtime) void {
+        self.output.close();
+        self.input.close();
+    }
+
+    fn abortHostEffects(self: *Runtime) void {
+        self.fetch.abort();
+    }
+
+    fn deinit(self: *Runtime) void {
+        self.closeInput();
+        self.fetch.shutdown();
+        self.thread.join();
+        self.ready.deinit();
+        self.fetch.deinit();
+        self.input.deinit(self.alloc);
+        self.output.deinit(self.alloc);
+        mem_utils.free(self.alloc, self.provider_settings);
+        if (self.effort) |effort| mem_utils.free(self.alloc, effort);
+        mem_utils.free(self.alloc, self.home);
+        mem_utils.free(self.alloc, self.workspace_root);
+        self.alloc.destroy(self);
+        releaseRuntimeSlot();
+    }
+};
+
+const RuntimeHandle = struct {
+    mutex: std.Io.Mutex = .init,
+    runtime: ?*Runtime,
+    cleanup_hook_registered: bool,
+
+    fn unregisterCleanup(self: *RuntimeHandle, env: c.napi_env) void {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        const registered = self.cleanup_hook_registered;
+        self.cleanup_hook_registered = false;
+        self.mutex.unlock(io);
+        if (registered) _ = c.napi_remove_env_cleanup_hook(env, cleanupRuntimeHandle, self);
+    }
+
+    fn destroy(self: *RuntimeHandle) void {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        const runtime = self.runtime;
+        self.runtime = null;
+        self.mutex.unlock(io);
+        if (runtime) |value| value.deinit();
+    }
+};
+
+fn cleanupRuntimeHandle(data: ?*anyopaque) callconv(.c) void {
+    const handle: *RuntimeHandle = @ptrCast(@alignCast(data.?));
+    const io = io_mod.getIo();
+    handle.mutex.lockUncancelable(io);
+    handle.cleanup_hook_registered = false;
+    handle.mutex.unlock(io);
+    handle.destroy();
+}
+
+var threaded_io: ?std.Io.Threaded = null;
+var threaded_io_state: std.atomic.Value(u8) = .init(0);
+var active_runtime_count: std.atomic.Value(usize) = .init(0);
+
+fn claimRuntimeSlot() bool {
+    var current = active_runtime_count.load(.acquire);
+    while (current < max_active_runtimes) {
+        if (active_runtime_count.cmpxchgWeak(current, current + 1, .acq_rel, .acquire)) |observed| {
+            current = observed;
+        } else return true;
+    }
+    return false;
+}
+
+fn releaseRuntimeSlot() void {
+    _ = active_runtime_count.fetchSub(1, .acq_rel);
+}
+
+fn ensureThreadedIo() void {
+    if (threaded_io_state.cmpxchgStrong(0, 1, .acq_rel, .acquire) == null) {
+        threaded_io = std.Io.Threaded.init(std.heap.c_allocator, .{});
+        io_mod.setIo(threaded_io.?.io());
+        const raw_environ: io_mod.RawEnviron = @ptrCast(std.c.environ);
+        io_mod.setRawEnviron(raw_environ);
+        http_proxy.getenv = io_mod.getenv;
+        threaded_io_state.store(2, .release);
+        return;
+    }
+    while (threaded_io_state.load(.acquire) != 2) std.atomic.spinLoopHint();
+}
+
+fn throw(env: c.napi_env, code: [*:0]const u8, message: [*:0]const u8) c.napi_value {
+    _ = c.napi_throw_error(env, code, message);
+    return null;
+}
+
+fn statusOk(env: c.napi_env, status: c.napi_status, message: [*:0]const u8) bool {
+    if (status == c.napi_ok) return true;
+    _ = c.napi_throw_error(env, "LIBREIRIN_NAPI", message);
+    return false;
+}
+
+fn callbackArgs(env: c.napi_env, info: c.napi_callback_info, argv: []c.napi_value) bool {
+    var argc = argv.len;
+    if (!statusOk(env, c.napi_get_cb_info(env, info, &argc, argv.ptr, null, null), "could not read arguments")) return false;
+    if (argc == argv.len) return true;
+    _ = c.napi_throw_type_error(env, "LIBREIRIN_INVALID_ARGUMENT", "missing required argument");
+    return false;
+}
+
+fn stringArg(env: c.napi_env, value: c.napi_value, alloc: Allocator, max_len: usize) ![]u8 {
+    var len: usize = 0;
+    if (c.napi_get_value_string_utf8(env, value, null, 0, &len) != c.napi_ok) return error.InvalidArgument;
+    if (len > max_len) return error.ArgumentTooLong;
+    const bytes = try alloc.alloc(u8, len + 1);
+    errdefer mem_utils.free(alloc, bytes);
+    var written: usize = 0;
+    if (c.napi_get_value_string_utf8(env, value, bytes.ptr, bytes.len, &written) != c.napi_ok) return error.InvalidArgument;
+    return bytes[0..written];
+}
+
+fn getNamedString(
+    env: c.napi_env,
+    object: c.napi_value,
+    name: [*:0]const u8,
+    alloc: Allocator,
+    max_len: usize,
+) !?[]u8 {
+    var present = false;
+    if (c.napi_has_named_property(env, object, name, &present) != c.napi_ok) {
+        if (exceptionPending(env)) return error.JavaScriptException;
+        return error.InvalidArgument;
+    }
+    if (!present) return null;
+    var value: c.napi_value = undefined;
+    if (c.napi_get_named_property(env, object, name, &value) != c.napi_ok) {
+        if (exceptionPending(env)) return error.JavaScriptException;
+        return error.InvalidArgument;
+    }
+    var value_type: c.napi_valuetype = undefined;
+    if (c.napi_typeof(env, value, &value_type) != c.napi_ok or value_type != c.napi_string) return error.InvalidArgument;
+    return try stringArg(env, value, alloc, max_len);
+}
+
+fn getNamedBool(
+    env: c.napi_env,
+    object: c.napi_value,
+    name: [*:0]const u8,
+) !?bool {
+    var present = false;
+    if (c.napi_has_named_property(env, object, name, &present) != c.napi_ok) {
+        if (exceptionPending(env)) return error.JavaScriptException;
+        return error.InvalidArgument;
+    }
+    if (!present) return null;
+    var value: c.napi_value = undefined;
+    if (c.napi_get_named_property(env, object, name, &value) != c.napi_ok) {
+        if (exceptionPending(env)) return error.JavaScriptException;
+        return error.InvalidArgument;
+    }
+    var value_type: c.napi_valuetype = undefined;
+    if (c.napi_typeof(env, value, &value_type) != c.napi_ok or value_type != c.napi_boolean) return error.InvalidArgument;
+    var result = false;
+    if (c.napi_get_value_bool(env, value, &result) != c.napi_ok) return error.InvalidArgument;
+    return result;
+}
+
+fn exceptionPending(env: c.napi_env) bool {
+    var pending = false;
+    return c.napi_is_exception_pending(env, &pending) == c.napi_ok and pending;
+}
+
+const CreateError = error{
+    JavaScriptException,
+    TooManyRuntimes,
+    InvalidProviderSettings,
+    InvalidEffort,
+    InvalidFast,
+    InvalidHome,
+    InvalidWorkspaceRoot,
+    OutOfMemory,
+    ThreadFailed,
+    ReadyChannelFailed,
+};
+
+fn createRuntime(env: c.napi_env, options: c.napi_value) CreateError!*Runtime {
+    if (!claimRuntimeSlot()) return error.TooManyRuntimes;
+    errdefer releaseRuntimeSlot();
+    const alloc = std.heap.c_allocator;
+    const provider_settings = (getNamedString(env, options, "providerSettings", alloc, max_provider_settings_bytes) catch |err| switch (err) {
+        error.JavaScriptException => return error.JavaScriptException,
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidProviderSettings,
+    }) orelse return error.InvalidProviderSettings;
+    errdefer mem_utils.free(alloc, provider_settings);
+    const effort = getNamedString(env, options, "effort", alloc, max_effort_bytes) catch |err| switch (err) {
+        error.JavaScriptException => return error.JavaScriptException,
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidEffort,
+    };
+    errdefer if (effort) |value| mem_utils.free(alloc, value);
+    const fast = getNamedBool(env, options, "fast") catch |err| switch (err) {
+        error.JavaScriptException => return error.JavaScriptException,
+        else => return error.InvalidFast,
+    };
+    const home = (getNamedString(env, options, "home", alloc, max_path_bytes) catch |err| switch (err) {
+        error.JavaScriptException => return error.JavaScriptException,
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidHome,
+    }) orelse return error.InvalidHome;
+    errdefer mem_utils.free(alloc, home);
+    const workspace_root = (getNamedString(env, options, "workspaceRoot", alloc, max_path_bytes) catch |err| switch (err) {
+        error.JavaScriptException => return error.JavaScriptException,
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidWorkspaceRoot,
+    }) orelse return error.InvalidWorkspaceRoot;
+    errdefer mem_utils.free(alloc, workspace_root);
+
+    const runtime = try alloc.create(Runtime);
+    errdefer alloc.destroy(runtime);
+    var ready = try ReadyNotifier.init();
+    errdefer ready.deinit();
+    runtime.* = .{
+        .alloc = alloc,
+        .provider_settings = provider_settings,
+        .effort = effort,
+        .fast = fast,
+        .home = home,
+        .workspace_root = workspace_root,
+        .ready = ready,
+        .thread = undefined,
+    };
+    runtime.fetch.ready = &runtime.ready;
+    runtime.output.ready = &runtime.ready;
+    runtime.host = host_stream_provider.Host.init(.{
+        .context = &runtime.fetch,
+        .open_fn = FetchBridge.open,
+        .status_fn = FetchBridge.statusFn,
+        .next_fn = FetchBridge.next,
+        .close_fn = FetchBridge.close,
+    });
+    runtime.thread = std.Thread.spawn(.{}, Runtime.run, .{runtime}) catch return error.ThreadFailed;
+    return runtime;
+}
+
+fn throwCreateError(env: c.napi_env, err: CreateError) c.napi_value {
+    return switch (err) {
+        error.JavaScriptException => null,
+        error.TooManyRuntimes => throw(env, "LIBREIRIN_NATIVE_LIMIT", "too many active native runtimes"),
+        error.InvalidProviderSettings => throw(env, "LIBREIRIN_INVALID_ARGUMENT", "providerSettings is required and must be a bounded JSON string"),
+        error.InvalidEffort => throw(env, "LIBREIRIN_INVALID_ARGUMENT", "effort must be a bounded string"),
+        error.InvalidFast => throw(env, "LIBREIRIN_INVALID_ARGUMENT", "fast must be a boolean"),
+        error.InvalidHome => throw(env, "LIBREIRIN_INVALID_ARGUMENT", "home is required and must be a bounded string"),
+        error.InvalidWorkspaceRoot => throw(env, "LIBREIRIN_INVALID_ARGUMENT", "workspaceRoot is required and must be a bounded string"),
+        error.OutOfMemory => throw(env, "LIBREIRIN_NATIVE_OOM", "could not allocate native runtime"),
+        error.ThreadFailed => throw(env, "LIBREIRIN_NATIVE_THREAD", "could not start native runtime thread"),
+        error.ReadyChannelFailed => throw(env, "LIBREIRIN_NATIVE_IO", "could not create native readiness channel"),
+    };
+}
+
+fn finalizeRuntimeHandle(env: c.napi_env, data: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
+    const handle: *RuntimeHandle = @ptrCast(@alignCast(data.?));
+    handle.unregisterCleanup(env);
+    handle.destroy();
+    std.heap.c_allocator.destroy(handle);
+}
+
+fn createCore(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_value {
+    var argv: [1]c.napi_value = undefined;
+    if (!callbackArgs(env, info, &argv)) return null;
+    const runtime = createRuntime(env, argv[0]) catch |err| return throwCreateError(env, err);
+    var runtime_owned = true;
+    defer if (runtime_owned) runtime.deinit();
+    const handle = std.heap.c_allocator.create(RuntimeHandle) catch
+        return throw(env, "LIBREIRIN_NATIVE_OOM", "could not allocate runtime handle");
+    var handle_owned = true;
+    defer if (handle_owned) {
+        handle.unregisterCleanup(env);
+        std.heap.c_allocator.destroy(handle);
+    };
+    handle.* = .{ .runtime = runtime, .cleanup_hook_registered = false };
+
+    if (!statusOk(
+        env,
+        c.napi_add_env_cleanup_hook(env, cleanupRuntimeHandle, handle),
+        "could not register native runtime cleanup",
+    )) return null;
+    handle.cleanup_hook_registered = true;
+
+    var result: c.napi_value = undefined;
+    if (!statusOk(env, c.napi_create_object(env, &result), "could not create runtime handle")) return null;
+    if (!statusOk(
+        env,
+        c.napi_type_tag_object(env, result, &runtime_handle_type_tag),
+        "could not brand runtime handle",
+    )) return null;
+    if (!statusOk(
+        env,
+        c.napi_wrap(env, result, handle, finalizeRuntimeHandle, null, null),
+        "could not attach native runtime",
+    )) return null;
+    runtime_owned = false;
+    handle_owned = false;
+    return result;
+}
+
+fn runtimeHandleArg(env: c.napi_env, info: c.napi_callback_info, argv: []c.napi_value) ?*RuntimeHandle {
+    if (!callbackArgs(env, info, argv)) return null;
+    var branded = false;
+    if (!statusOk(
+        env,
+        c.napi_check_object_type_tag(env, argv[0], &runtime_handle_type_tag, &branded),
+        "could not validate runtime handle",
+    )) return null;
+    if (!branded) {
+        _ = c.napi_throw_type_error(env, "LIBREIRIN_INVALID_ARGUMENT", "invalid runtime handle");
+        return null;
+    }
+    var context: ?*anyopaque = null;
+    if (!statusOk(env, c.napi_unwrap(env, argv[0], &context), "invalid runtime handle")) return null;
+    return @ptrCast(@alignCast(context orelse return null));
+}
+
+fn lockRuntime(env: c.napi_env, handle: *RuntimeHandle) ?*Runtime {
+    handle.mutex.lockUncancelable(io_mod.getIo());
+    const runtime = handle.runtime orelse {
+        handle.mutex.unlock(io_mod.getIo());
+        _ = c.napi_throw_error(env, "LIBREIRIN_NATIVE_CLOSED", "native runtime is closed");
+        return null;
+    };
+    return runtime;
+}
+
+fn unlockRuntime(handle: *RuntimeHandle) void {
+    handle.mutex.unlock(io_mod.getIo());
+}
+
+fn takeCoreReadyFd(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_value {
+    var argv: [1]c.napi_value = undefined;
+    const handle = runtimeHandleArg(env, info, &argv) orelse return null;
+    const runtime = lockRuntime(env, handle) orelse return null;
+    defer unlockRuntime(handle);
+    const reader = runtime.ready.reader orelse
+        return throw(env, "LIBREIRIN_INVALID_ARGUMENT", "readiness descriptor already transferred");
+    var value: c.napi_value = undefined;
+    if (!statusOk(env, c.napi_create_int32(env, reader, &value), "could not transfer readiness descriptor")) return null;
+    runtime.ready.reader = null;
+    return value;
+}
+
+fn fetch_handle_arg(env: c.napi_env, value: c.napi_value) ?fetch_state.Handle {
+    var number: f64 = 0;
+    if (c.napi_get_value_double(env, value, &number) != c.napi_ok or
+        !std.math.isFinite(number) or
+        number < 1 or
+        number > @as(f64, @floatFromInt(std.math.maxInt(fetch_state.Handle))) or
+        @floor(number) != number)
+    {
+        _ = c.napi_throw_type_error(env, "LIBREIRIN_INVALID_ARGUMENT", "fetch handle must be a positive int32");
+        return null;
+    }
+    return @intFromFloat(number);
+}
+
+fn fetch_operation_value(env: c.napi_env, result: FetchOperationResult) c.napi_value {
+    var value: c.napi_value = undefined;
+    if (!statusOk(env, c.napi_create_uint32(env, @intFromEnum(result), &value), "could not create fetch operation result")) return null;
+    return value;
+}
+
+fn writeCore(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_value {
+    var argv: [2]c.napi_value = undefined;
+    const handle = runtimeHandleArg(env, info, &argv) orelse return null;
+    const runtime = lockRuntime(env, handle) orelse return null;
+    defer unlockRuntime(handle);
+    var data: ?*anyopaque = null;
+    var len: usize = 0;
+    if (!statusOk(env, c.napi_get_buffer_info(env, argv[1], &data, &len), "write() requires a Buffer")) return null;
+    const bytes = if (len == 0) &.{} else @as([*]const u8, @ptrCast(data orelse return throw(env, "LIBREIRIN_NATIVE_IO", "Buffer data is unavailable")))[0..len];
+    runtime.input.write(runtime.alloc, bytes) catch |err| return switch (err) {
+        error.InputClosed => throw(env, "LIBREIRIN_NATIVE_CLOSED", "native runtime input is closed"),
+        error.InputQueueFull => throw(env, "LIBREIRIN_NATIVE_BACKPRESSURE", "native runtime input queue is full"),
+        error.OutOfMemory => throw(env, "LIBREIRIN_NATIVE_OOM", "could not queue native input"),
+    };
+    var value: c.napi_value = undefined;
+    _ = c.napi_get_undefined(env, &value);
+    return value;
+}
+
+fn closeCore(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_value {
+    var argv: [1]c.napi_value = undefined;
+    const handle = runtimeHandleArg(env, info, &argv) orelse return null;
+    const runtime = lockRuntime(env, handle) orelse return null;
+    defer unlockRuntime(handle);
+    runtime.closeInput();
+    var value: c.napi_value = undefined;
+    _ = c.napi_get_undefined(env, &value);
+    return value;
+}
+
+fn drainCore(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_value {
+    var argv: [1]c.napi_value = undefined;
+    const handle = runtimeHandleArg(env, info, &argv) orelse return null;
+    const runtime = lockRuntime(env, handle) orelse return null;
+    defer unlockRuntime(handle);
+    const available = runtime.output.available() catch
+        return throw(env, "LIBREIRIN_NATIVE_IO", "native output delivery failed");
+    const len = @min(available, max_drain_bytes);
+    var value: c.napi_value = undefined;
+    var data: ?*anyopaque = null;
+    if (!statusOk(env, c.napi_create_buffer(env, len, &data, &value), "could not allocate output Buffer")) return null;
+    if (len == 0) return value;
+    _ = runtime.output.drain(@as([*]u8, @ptrCast(data.?))[0..len]);
+    return value;
+}
+
+fn takeCoreFetch(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_value {
+    var argv: [1]c.napi_value = undefined;
+    const handle = runtimeHandleArg(env, info, &argv) orelse return null;
+    const runtime = lockRuntime(env, handle) orelse return null;
+    defer unlockRuntime(handle);
+    const io = io_mod.getIo();
+    runtime.fetch.mutex.lockUncancelable(io);
+    defer runtime.fetch.mutex.unlock(io);
+    const decision = fetch_state.decide(runtime.fetch.phase, .take_request);
+    if (decision.action != .applied) {
+        var value: c.napi_value = undefined;
+        _ = c.napi_get_null(env, &value);
+        return value;
+    }
+    const len = runtime.fetch.request.items.len;
+    var value: c.napi_value = undefined;
+    var data: ?*anyopaque = null;
+    if (!statusOk(env, c.napi_create_buffer(env, len, &data, &value), "could not allocate fetch request Buffer")) return null;
+    if (len > 0) @memcpy(@as([*]u8, @ptrCast(data.?))[0..len], runtime.fetch.request.items);
+    runtime.fetch.request.clearRetainingCapacity();
+    runtime.fetch.phase = decision.phase;
+    return value;
+}
+
+fn coreFetchActive(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_value {
+    var argv: [2]c.napi_value = undefined;
+    const runtime_handle = runtimeHandleArg(env, info, &argv) orelse return null;
+    const fetch_handle = fetch_handle_arg(env, argv[1]) orelse return null;
+    const runtime = lockRuntime(env, runtime_handle) orelse return null;
+    defer unlockRuntime(runtime_handle);
+    var value: c.napi_value = undefined;
+    _ = c.napi_get_boolean(env, runtime.fetch.is_active(fetch_handle), &value);
+    return value;
+}
+
+fn startCoreFetchResponse(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_value {
+    var argv: [3]c.napi_value = undefined;
+    const runtime_handle = runtimeHandleArg(env, info, &argv) orelse return null;
+    const fetch_handle = fetch_handle_arg(env, argv[1]) orelse return null;
+    const runtime = lockRuntime(env, runtime_handle) orelse return null;
+    defer unlockRuntime(runtime_handle);
+    var status: u32 = 0;
+    if (c.napi_get_value_uint32(env, argv[2], &status) != c.napi_ok or status > std.math.maxInt(u16))
+        return throw(env, "LIBREIRIN_INVALID_ARGUMENT", "fetch response status must be a uint16");
+    return fetch_operation_value(env, runtime.fetch.startResponse(fetch_handle, @intCast(status)));
+}
+
+fn pushCoreFetchResponse(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_value {
+    var argv: [3]c.napi_value = undefined;
+    const runtime_handle = runtimeHandleArg(env, info, &argv) orelse return null;
+    const fetch_handle = fetch_handle_arg(env, argv[1]) orelse return null;
+    const runtime = lockRuntime(env, runtime_handle) orelse return null;
+    defer unlockRuntime(runtime_handle);
+    var data: ?*anyopaque = null;
+    var len: usize = 0;
+    if (!statusOk(env, c.napi_get_buffer_info(env, argv[2], &data, &len), "fetch response chunk requires a Buffer")) return null;
+    const bytes = if (len == 0) &.{} else @as([*]const u8, @ptrCast(data.?))[0..len];
+    const result = runtime.fetch.pushResponse(fetch_handle, bytes) catch
+        return throw(env, "LIBREIRIN_NATIVE_OOM", "could not queue fetch response");
+    return fetch_operation_value(env, result);
+}
+
+fn finishCoreFetch(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_value {
+    var argv: [2]c.napi_value = undefined;
+    const runtime_handle = runtimeHandleArg(env, info, &argv) orelse return null;
+    const fetch_handle = fetch_handle_arg(env, argv[1]) orelse return null;
+    const runtime = lockRuntime(env, runtime_handle) orelse return null;
+    defer unlockRuntime(runtime_handle);
+    return fetch_operation_value(env, runtime.fetch.finishResponse(fetch_handle));
+}
+
+fn failCoreFetch(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_value {
+    var argv: [2]c.napi_value = undefined;
+    const runtime_handle = runtimeHandleArg(env, info, &argv) orelse return null;
+    const fetch_handle = fetch_handle_arg(env, argv[1]) orelse return null;
+    const runtime = lockRuntime(env, runtime_handle) orelse return null;
+    defer unlockRuntime(runtime_handle);
+    return fetch_operation_value(env, runtime.fetch.failResponse(fetch_handle));
+}
+
+fn abortCoreFetch(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_value {
+    var argv: [1]c.napi_value = undefined;
+    const handle = runtimeHandleArg(env, info, &argv) orelse return null;
+    const runtime = lockRuntime(env, handle) orelse return null;
+    defer unlockRuntime(handle);
+    runtime.abortHostEffects();
+    var value: c.napi_value = undefined;
+    _ = c.napi_get_undefined(env, &value);
+    return value;
+}
+
+fn coreExited(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_value {
+    var argv: [1]c.napi_value = undefined;
+    const handle = runtimeHandleArg(env, info, &argv) orelse return null;
+    const runtime = lockRuntime(env, handle) orelse return null;
+    defer unlockRuntime(handle);
+    var value: c.napi_value = undefined;
+    _ = c.napi_get_boolean(env, runtime.exited.load(.seq_cst), &value);
+    return value;
+}
+
+fn coreExitCode(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_value {
+    var argv: [1]c.napi_value = undefined;
+    const handle = runtimeHandleArg(env, info, &argv) orelse return null;
+    const runtime = lockRuntime(env, handle) orelse return null;
+    defer unlockRuntime(handle);
+    var value: c.napi_value = undefined;
+    _ = c.napi_create_uint32(env, runtime.exit_code.load(.seq_cst), &value);
+    return value;
+}
+
+fn destroyCore(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_value {
+    var argv: [1]c.napi_value = undefined;
+    const handle = runtimeHandleArg(env, info, &argv) orelse return null;
+    handle.unregisterCleanup(env);
+    handle.destroy();
+    var value: c.napi_value = undefined;
+    _ = c.napi_get_undefined(env, &value);
+    return value;
+}
+
+fn exportFunction(env: c.napi_env, exports: c.napi_value, name: [*:0]const u8, callback: c.napi_callback) bool {
+    var function: c.napi_value = undefined;
+    if (!statusOk(env, c.napi_create_function(env, name, c.NAPI_AUTO_LENGTH, callback, null, &function), "could not create addon function")) return false;
+    return statusOk(env, c.napi_set_named_property(env, exports, name, function), "could not export addon function");
+}
+
+export fn napi_register_module_v1(env: c.napi_env, exports: c.napi_value) callconv(.c) c.napi_value {
+    ensureThreadedIo();
+    var api_version: c.napi_value = undefined;
+    if (!statusOk(env, c.napi_create_uint32(env, 4, &api_version), "could not create API version")) return null;
+    if (!statusOk(env, c.napi_set_named_property(env, exports, "libreirinApiVersion", api_version), "could not export API version")) return null;
+    if (!exportFunction(env, exports, "createCore", createCore)) return null;
+    if (!exportFunction(env, exports, "takeCoreReadyFd", takeCoreReadyFd)) return null;
+    if (!exportFunction(env, exports, "writeCore", writeCore)) return null;
+    if (!exportFunction(env, exports, "closeCore", closeCore)) return null;
+    if (!exportFunction(env, exports, "drainCore", drainCore)) return null;
+    if (!exportFunction(env, exports, "takeCoreFetch", takeCoreFetch)) return null;
+    if (!exportFunction(env, exports, "coreFetchActive", coreFetchActive)) return null;
+    if (!exportFunction(env, exports, "startCoreFetchResponse", startCoreFetchResponse)) return null;
+    if (!exportFunction(env, exports, "pushCoreFetchResponse", pushCoreFetchResponse)) return null;
+    if (!exportFunction(env, exports, "finishCoreFetch", finishCoreFetch)) return null;
+    if (!exportFunction(env, exports, "failCoreFetch", failCoreFetch)) return null;
+    if (!exportFunction(env, exports, "abortCoreFetch", abortCoreFetch)) return null;
+    if (!exportFunction(env, exports, "coreExited", coreExited)) return null;
+    if (!exportFunction(env, exports, "coreExitCode", coreExitCode)) return null;
+    if (!exportFunction(env, exports, "destroyCore", destroyCore)) return null;
+    return exports;
+}

@@ -1,0 +1,1176 @@
+const std = @import("std");
+const mem_utils = @import("../shared/mem_utils.zig");
+const io_mod = @import("../shared/io.zig");
+const context_limits = @import("../config/context_limits.zig");
+const localized_text = @import("../i18n/localized_text.zig");
+
+pub const max_frontmatter_bytes: usize = 64 * 1024;
+pub const max_name_bytes: usize = 256;
+
+/// Returns the nonempty input unchanged, or the static main-document path.
+pub fn resource_path_or_main(resource: ?[]const u8) []const u8 {
+    const path = resource orelse return "SKILL.md";
+    return if (path.len == 0) "SKILL.md" else path;
+}
+
+pub const Skill = struct {
+    name: []const u8,
+    description: []const u8,
+    path: []const u8,
+    source: SkillSource,
+    /// Owned with discovered entries. Null keeps managed skills strict.
+    read_authority: ?[]const u8 = null,
+    /// Frontmatter `disable-model-invocation: true`; only the user may request it.
+    disable_model_invocation: bool = false,
+    metadata_inode: std.Io.File.INode = 0,
+    metadata_size: u64 = 0,
+    metadata_mtime: std.Io.Timestamp = .zero,
+};
+
+pub const SkillDiagnosticCause = union(enum) {
+    invalid_metadata: InvalidMetadataCause,
+    linked_candidate_unavailable,
+    unreadable,
+    oversized,
+};
+
+pub const SkillDiagnosticScope = enum { root, candidate };
+
+pub const SkillDiagnostic = struct {
+    path: []const u8,
+    source: SkillSource,
+    scope: SkillDiagnosticScope,
+    cause: SkillDiagnosticCause,
+};
+
+/// Borrows canonical text and typed diagnostics during presentation. Owned copies
+/// use dupeDiscoveryNotice/freeDiscoveryNotice; model text stays in its producer.
+pub const DiscoveryNotice = struct {
+    canonical_text: []const u8,
+    diagnostics: []const SkillDiagnostic,
+};
+
+pub fn dupeDiscoveryNotice(alloc: std.mem.Allocator, notice: DiscoveryNotice) std.mem.Allocator.Error!DiscoveryNotice {
+    const text = try mem_utils.dupe(alloc, notice.canonical_text);
+    errdefer mem_utils.free(alloc, text);
+    return .{ .canonical_text = text, .diagnostics = try dupeDiagnostics(alloc, notice.diagnostics) };
+}
+
+pub fn freeDiscoveryNotice(alloc: std.mem.Allocator, notice: DiscoveryNotice) void {
+    mem_utils.free(alloc, notice.canonical_text);
+    freeDiagnostics(alloc, notice.diagnostics);
+}
+
+pub fn dupeDiscoveryNotices(alloc: std.mem.Allocator, notices: []const DiscoveryNotice) std.mem.Allocator.Error![]DiscoveryNotice {
+    const owned = try alloc.alloc(DiscoveryNotice, notices.len);
+    var initialized: usize = 0;
+    errdefer {
+        for (owned[0..initialized]) |notice| freeDiscoveryNotice(alloc, notice);
+        mem_utils.free(alloc, owned);
+    }
+    for (notices, owned) |notice, *copy| {
+        copy.* = try dupeDiscoveryNotice(alloc, notice);
+        initialized += 1;
+    }
+    return owned;
+}
+
+pub fn freeDiscoveryNotices(alloc: std.mem.Allocator, notices: []const DiscoveryNotice) void {
+    for (notices) |notice| freeDiscoveryNotice(alloc, notice);
+    mem_utils.free(alloc, notices);
+}
+
+pub fn dupeDiagnostics(alloc: std.mem.Allocator, diagnostics: []const SkillDiagnostic) std.mem.Allocator.Error![]SkillDiagnostic {
+    const owned = try alloc.alloc(SkillDiagnostic, diagnostics.len);
+    var initialized: usize = 0;
+    errdefer {
+        for (owned[0..initialized]) |item| mem_utils.free(alloc, item.path);
+        mem_utils.free(alloc, owned);
+    }
+    for (diagnostics, owned) |item, *copy| {
+        copy.* = item;
+        copy.path = try mem_utils.dupe(alloc, item.path);
+        initialized += 1;
+    }
+    return owned;
+}
+
+pub fn freeDiagnostics(alloc: std.mem.Allocator, diagnostics: []const SkillDiagnostic) void {
+    for (diagnostics) |item| mem_utils.free(alloc, item.path);
+    mem_utils.free(alloc, diagnostics);
+}
+
+pub const ExplicitLoadFailure = union(enum) {
+    missing,
+    name_mismatch,
+    ambiguous,
+    incomplete,
+    file_limit: LimitFailure,
+    chunk_limit: LimitFailure,
+    result_limit: usize,
+
+    pub const LimitFailure = struct {
+        observed_bytes: usize,
+        limit: context_limits.Resolved,
+    };
+};
+
+/// Borrowed during presentation; the explicit prompt section owns all row slices.
+pub const ExplicitLoadRow = struct {
+    name: []const u8,
+    /// Required for missing/name_mismatch failures; ambiguous rows use choices.
+    location: ?[]const u8 = null,
+    choices: []const []const u8 = &.{},
+    failure: ?ExplicitLoadFailure = null,
+};
+
+/// Borrows the prompt section's semantic human presentation. Model protocol text
+/// stays in the invocation producer; owned copies use clone/deinit.
+pub const ExplicitLoadNotice = struct {
+    summary: localized_text.LocalizedText,
+    details: ?localized_text.LocalizedText = null,
+    failed: usize,
+
+    pub fn clone(self: ExplicitLoadNotice, alloc: std.mem.Allocator) std.mem.Allocator.Error!ExplicitLoadNotice {
+        const summary = try self.summary.clone(alloc);
+        errdefer summary.deinit(alloc);
+        return .{
+            .summary = summary,
+            .details = if (self.details) |details| try details.clone(alloc) else null,
+            .failed = self.failed,
+        };
+    }
+
+    pub fn deinit(self: ExplicitLoadNotice, alloc: std.mem.Allocator) void {
+        self.summary.deinit(alloc);
+        if (self.details) |details| details.deinit(alloc);
+    }
+};
+
+pub fn freeExplicitLoadRow(alloc: std.mem.Allocator, row: ExplicitLoadRow) void {
+    mem_utils.free(alloc, row.name);
+    if (row.location) |location| mem_utils.free(alloc, location);
+    for (row.choices) |choice| mem_utils.free(alloc, choice);
+    mem_utils.free(alloc, row.choices);
+}
+
+pub fn freeExplicitLoadRows(alloc: std.mem.Allocator, rows: []const ExplicitLoadRow) void {
+    for (rows) |row| freeExplicitLoadRow(alloc, row);
+    mem_utils.free(alloc, rows);
+}
+
+pub const PreparedSkill = struct {
+    skill: Skill,
+    diagnostics: []SkillDiagnostic = &.{},
+};
+
+/// Owns every byte slice, including diagnostic paths, in the execution allocator.
+pub const ExecuteOutput = struct {
+    model_output: []const u8,
+    notice: ?[]const u8 = null,
+    diagnostic_notice: ?[]const u8 = null,
+    diagnostics: []const SkillDiagnostic = &.{},
+    load_failure: ?ExplicitLoadFailure = null,
+    complete: bool = false,
+};
+
+/// Both variants own their slices in the preparation allocator.
+pub const CallPreparation = union(enum) {
+    selected: PreparedSkill,
+    failure: ExecuteOutput,
+};
+
+/// Borrows roots from the catalog retained by the active turn.
+pub const Locations = struct {
+    namespace: u64 = 0,
+    roots: []const []const u8 = &.{},
+    skills: []const Skill = &.{},
+    diagnostics: []const SkillDiagnostic = &.{},
+
+    pub fn resolve(self: Locations, alloc: std.mem.Allocator, location: []const u8) ![]u8 {
+        if (!std.mem.startsWith(u8, location, "skill:")) return mem_utils.dupe(alloc, location);
+        const suffix = location["skill:".len..];
+        if (suffix.len < 19 or suffix[16] != ':') return error.InvalidSkillLocation;
+        const namespace = std.fmt.parseInt(u64, suffix[0..16], 16) catch return error.InvalidSkillLocation;
+        if (namespace != self.namespace) return error.StaleSkillLocation;
+        const slash = std.mem.findScalar(u8, suffix[17..], '/') orelse return error.InvalidSkillLocation;
+        const index = std.fmt.parseInt(usize, suffix[17..][0..slash], 10) catch return error.InvalidSkillLocation;
+        if (index >= self.roots.len) return error.InvalidSkillLocation;
+        const encoded_leaf = suffix[17 + slash + 1 ..];
+        var position: usize = 0;
+        while (position < encoded_leaf.len) : (position += 1) {
+            if (encoded_leaf[position] != '%') continue;
+            if (encoded_leaf.len - position < 3 or !std.ascii.isHex(encoded_leaf[position + 1]) or !std.ascii.isHex(encoded_leaf[position + 2])) return error.InvalidSkillLocation;
+            position += 2;
+        }
+        const decoded = try mem_utils.dupe(alloc, encoded_leaf);
+        defer mem_utils.free(alloc, decoded);
+        const leaf = std.Uri.percentDecodeInPlace(decoded);
+        if (leaf.len == 0 or std.mem.eql(u8, leaf, ".") or std.mem.eql(u8, leaf, "..") or
+            std.mem.findAny(u8, leaf, "/\\\x00") != null or !std.unicode.utf8ValidateSlice(leaf)) return error.InvalidSkillLocation;
+        return std.fs.path.join(alloc, &.{ self.roots[index], leaf });
+    }
+};
+
+pub const SkillSource = enum {
+    workspace_reirin,
+    workspace_shared,
+    workspace_opencode,
+    workspace_codex,
+    workspace_claude,
+    workspace_agents,
+    workspace_claw,
+    global_reirin,
+    global_opencode,
+    global_codex,
+    global_claude,
+    global_agents,
+    global_claw,
+};
+
+test "skill locations preserve exact roots and reject stale or unsafe identities" {
+    const alloc = std.testing.allocator;
+    const locations: Locations = .{ .namespace = 19, .roots = &.{ "/first", "/second" } };
+    const valid = [_]struct { location: []const u8, path: []const u8 }{
+        .{ .location = "skill:0000000000000013:1/review", .path = "/second/review" },
+        .{ .location = "skill:0000000000000013:0/review%26more", .path = "/first/review&more" },
+        .{ .location = "skill:0000000000000013:0/%252e%252e", .path = "/first/%2e%2e" },
+    };
+    for (valid) |case| {
+        const path = try locations.resolve(alloc, case.location);
+        defer alloc.free(path);
+        try std.testing.expectEqualStrings(case.path, path);
+    }
+    try std.testing.expectError(error.StaleSkillLocation, locations.resolve(alloc, "skill:0000000000000012:1/review"));
+    for ([_][]const u8{
+        "skill:0000000000000013:2/review",
+        "skill:0000000000000013:0/../review",
+        "skill:0000000000000013:0/..",
+        "skill:0000000000000013:0/%2e%2e",
+        "skill:0000000000000013:0/review%2fother",
+        "skill:0000000000000013:0/review%5Cother",
+        "skill:0000000000000013:0/review%00other",
+        "skill:0000000000000013:0/%ff",
+        "skill:0000000000000013:0/%",
+        "skill:0000000000000013:0/%2",
+        "skill:0000000000000013:0/%gg",
+        "skill:0000000000000013:0/",
+    }) |location| {
+        try std.testing.expectError(error.InvalidSkillLocation, locations.resolve(alloc, location));
+    }
+}
+
+/// One default skill root. `path` is relative to a workspace ancestor or the
+/// home directory, depending on which table declares the spec.
+pub const RootSpec = struct {
+    source: SkillSource,
+    path: []const u8,
+};
+
+/// Borrowed root policy supplied by a product capability owner.
+pub const RootPolicy = struct {
+    workspace_roots: []const RootSpec = &.{},
+    /// Source identity for the managed install directory passed to discovery.
+    /// A null source excludes that directory from the policy.
+    managed_root_source: ?SkillSource,
+    global_roots: []const RootSpec = &.{},
+};
+
+pub const InvalidMetadataCause = enum {
+    frontmatter_too_long,
+    missing_closing_delimiter,
+    missing_name,
+    duplicate_recognized_key,
+    invalid_name,
+    name_too_long,
+    malformed_quote,
+    unsupported_multiline,
+    invalid_utf8,
+    control_byte,
+    invalid_boolean,
+};
+
+const MetadataStatus = union(enum) {
+    no_frontmatter,
+    valid,
+    invalid: InvalidMetadataCause,
+};
+
+const BlockDescriptionStyle = enum {
+    folded_clip,
+    folded_strip,
+    literal_clip,
+};
+
+const BlockDescription = struct {
+    style: BlockDescriptionStyle,
+    base_indent: usize,
+    decoded_len: usize,
+
+    fn decode_into(self: BlockDescription, raw: []const u8, output: []u8) void {
+        _ = decode_block_description(raw, self.base_indent, self.style, output);
+    }
+};
+
+const ParsedSkillFile = struct {
+    name: ?[]const u8,
+    description: ?[]const u8,
+    description_block: ?BlockDescription = null,
+    disable_model_invocation: bool = false,
+    body: []const u8,
+    status: MetadataStatus,
+};
+
+pub const SkillMetadata = struct {
+    name: []const u8,
+    description: []const u8,
+    description_block: ?BlockDescription,
+    disable_model_invocation: bool = false,
+
+    pub fn description_len(self: SkillMetadata) usize {
+        return if (self.description_block) |block| block.decoded_len else self.description.len;
+    }
+
+    pub fn write_description(self: SkillMetadata, output: []u8) void {
+        if (self.description_block) |block| {
+            block.decode_into(self.description, output);
+        } else {
+            @memcpy(output, self.description);
+        }
+    }
+};
+
+const SkillMetadataResult = union(enum) {
+    valid: SkillMetadata,
+    invalid: InvalidMetadataCause,
+};
+
+pub fn resolveMetadata(parsed: ParsedSkillFile, fallback_name: []const u8) SkillMetadataResult {
+    return switch (parsed.status) {
+        .no_frontmatter => if (invalidSkillNameCause(fallback_name)) |cause|
+            .{ .invalid = cause }
+        else
+            .{ .valid = .{ .name = fallback_name, .description = "", .description_block = null } },
+        .valid => .{ .valid = .{
+            .name = parsed.name.?,
+            .description = parsed.description orelse "",
+            .description_block = parsed.description_block,
+            .disable_model_invocation = parsed.disable_model_invocation,
+        } },
+        .invalid => |cause| .{ .invalid = cause },
+    };
+}
+
+pub fn parseSkillFile(content: []const u8) ParsedSkillFile {
+    const header_start = frontmatterHeaderStart(content) orelse {
+        return .{
+            .name = null,
+            .description = null,
+            .body = content,
+            .status = .no_frontmatter,
+        };
+    };
+    const closing = findClosingDelimiter(content[0..@min(content.len, max_frontmatter_bytes + 1)], header_start) orelse {
+        return .{
+            .name = null,
+            .description = null,
+            .body = content,
+            .status = .{ .invalid = if (content.len > max_frontmatter_bytes) .frontmatter_too_long else .missing_closing_delimiter },
+        };
+    };
+    if (closing.body_start > max_frontmatter_bytes) return .{
+        .name = null,
+        .description = null,
+        .body = content,
+        .status = .{ .invalid = .frontmatter_too_long },
+    };
+
+    const header = content[header_start..closing.header_end];
+    const body = std.mem.trimStart(u8, content[closing.body_start..], "\r\n");
+
+    var name: ?[]const u8 = null;
+    var description: ?[]const u8 = null;
+    var description_block: ?BlockDescription = null;
+    var invalid_cause: ?InvalidMetadataCause = null;
+    var saw_name = false;
+    var saw_description = false;
+    var disable_model_invocation: ?bool = null;
+    var previous_line_recognized = false;
+
+    var line_offset: usize = 0;
+    while (headerLineAt(header, line_offset)) |line| {
+        line_offset = line.next;
+        const trimmed = std.mem.trim(u8, line.bytes, " \t");
+        if (trimmed.len == 0 or trimmed[0] == '#') continue;
+        if (previous_line_recognized and (line.bytes[0] == ' ' or line.bytes[0] == '\t')) {
+            setFirstInvalidCause(&invalid_cause, .unsupported_multiline);
+            previous_line_recognized = false;
+            continue;
+        }
+
+        const colon_idx = std.mem.find(u8, trimmed, ":") orelse {
+            previous_line_recognized = false;
+            continue;
+        };
+        const key = std.mem.trim(u8, trimmed[0..colon_idx], " \t");
+        const raw_value = std.mem.trim(u8, trimmed[colon_idx + 1 ..], " \t");
+
+        if (std.mem.eql(u8, key, "name")) {
+            previous_line_recognized = true;
+            if (saw_name) setFirstInvalidCause(&invalid_cause, .duplicate_recognized_key);
+            saw_name = true;
+            const parsed_value = parseRecognizedValue(raw_value);
+            name = parsed_value.value;
+            if (parsed_value.invalid_cause) |cause| setFirstInvalidCause(&invalid_cause, cause);
+        } else if (std.mem.eql(u8, key, "description")) {
+            if (saw_description) setFirstInvalidCause(&invalid_cause, .duplicate_recognized_key);
+            saw_description = true;
+            if (block_description_style(raw_value)) |style| {
+                const parsed_block = parse_block_description(header, line_offset, style);
+                description = parsed_block.value;
+                description_block = parsed_block.block;
+                line_offset = parsed_block.next_offset;
+                previous_line_recognized = false;
+                if (parsed_block.invalid_cause) |cause| setFirstInvalidCause(&invalid_cause, cause);
+            } else {
+                previous_line_recognized = true;
+                const parsed_value = parseRecognizedValue(raw_value);
+                description = parsed_value.value;
+                description_block = null;
+                if (parsed_value.invalid_cause) |cause| setFirstInvalidCause(&invalid_cause, cause);
+            }
+        } else if (std.mem.eql(u8, key, "disable-model-invocation")) {
+            previous_line_recognized = true;
+            if (disable_model_invocation != null) setFirstInvalidCause(&invalid_cause, .duplicate_recognized_key);
+            const parsed_value = parseRecognizedValue(raw_value);
+            if (parsed_value.invalid_cause) |cause| setFirstInvalidCause(&invalid_cause, cause);
+            disable_model_invocation = if (std.mem.eql(u8, parsed_value.value, "true"))
+                true
+            else if (std.mem.eql(u8, parsed_value.value, "false"))
+                false
+            else blk: {
+                setFirstInvalidCause(&invalid_cause, .invalid_boolean);
+                break :blk false;
+            };
+        } else {
+            previous_line_recognized = false;
+        }
+    }
+
+    if (name) |skill_name| {
+        if (invalidSkillNameCause(skill_name)) |cause| setFirstInvalidCause(&invalid_cause, cause);
+    } else {
+        setFirstInvalidCause(&invalid_cause, .missing_name);
+    }
+    if (description_block == null) {
+        if (description) |skill_description| {
+            if (invalidTextCause(skill_description)) |cause| {
+                setFirstInvalidCause(&invalid_cause, cause);
+            }
+        }
+    }
+    if (invalid_cause != null) description_block = null;
+
+    return .{
+        .name = name,
+        .description = description,
+        .description_block = description_block,
+        .disable_model_invocation = disable_model_invocation orelse false,
+        .body = body,
+        .status = if (invalid_cause) |cause| .{ .invalid = cause } else .valid,
+    };
+}
+
+const HeaderLine = struct {
+    start: usize,
+    bytes: []const u8,
+    next: usize,
+};
+
+fn headerLineAt(header: []const u8, start: usize) ?HeaderLine {
+    if (start >= header.len) return null;
+    const newline_offset = std.mem.findScalar(u8, header[start..], '\n');
+    const line_end = if (newline_offset) |offset| start + offset else header.len;
+    const raw_line = header[start..line_end];
+    const line = if (raw_line.len > 0 and raw_line[raw_line.len - 1] == '\r')
+        raw_line[0 .. raw_line.len - 1]
+    else
+        raw_line;
+    return .{
+        .start = start,
+        .bytes = line,
+        .next = if (newline_offset != null) line_end + 1 else line_end,
+    };
+}
+
+const ParsedBlockDescription = struct {
+    value: []const u8,
+    block: BlockDescription,
+    next_offset: usize,
+    invalid_cause: ?InvalidMetadataCause,
+};
+
+fn parse_block_description(header: []const u8, start: usize, style: BlockDescriptionStyle) ParsedBlockDescription {
+    var base_indent: ?usize = null;
+    var invalid_cause: ?InvalidMetadataCause = null;
+    var can_decode = true;
+    var line_offset = start;
+    var block_end = header.len;
+
+    while (headerLineAt(header, line_offset)) |line| {
+        line_offset = line.next;
+        if (is_structural_blank(line.bytes)) continue;
+
+        const indent = leading_space_count(line.bytes);
+        if (indent == 0) {
+            if (line.bytes[0] == '\t') {
+                setFirstInvalidCause(&invalid_cause, .unsupported_multiline);
+                can_decode = false;
+                continue;
+            }
+            block_end = line.start;
+            line_offset = line.start;
+            break;
+        }
+        if (indent < line.bytes.len and line.bytes[indent] == '\t') {
+            setFirstInvalidCause(&invalid_cause, .unsupported_multiline);
+            can_decode = false;
+            continue;
+        }
+
+        if (base_indent) |established_indent| {
+            if (indent < established_indent) {
+                setFirstInvalidCause(&invalid_cause, .unsupported_multiline);
+                can_decode = false;
+                continue;
+            }
+        } else {
+            base_indent = indent;
+        }
+
+        const content_line = line.bytes[base_indent.?..];
+        if (invalidTextCause(content_line)) |cause| setFirstInvalidCause(&invalid_cause, cause);
+    }
+
+    const raw_value = header[start..block_end];
+    const decoded_len = if (can_decode)
+        decode_block_description(raw_value, base_indent orelse 0, style, null)
+    else
+        0;
+
+    return .{
+        .value = raw_value,
+        .block = .{
+            .style = style,
+            .base_indent = base_indent orelse 0,
+            .decoded_len = decoded_len,
+        },
+        .next_offset = line_offset,
+        .invalid_cause = invalid_cause,
+    };
+}
+
+fn block_description_style(value: []const u8) ?BlockDescriptionStyle {
+    if (std.mem.eql(u8, value, ">")) return .folded_clip;
+    if (std.mem.eql(u8, value, ">-")) return .folded_strip;
+    if (std.mem.eql(u8, value, "|")) return .literal_clip;
+    return null;
+}
+
+fn is_structural_blank(line: []const u8) bool {
+    return std.mem.trim(u8, line, " \t").len == 0;
+}
+
+fn leading_space_count(line: []const u8) usize {
+    var count: usize = 0;
+    while (count < line.len and line[count] == ' ') : (count += 1) {}
+    return count;
+}
+
+const DescriptionEmitter = struct {
+    output: ?[]u8,
+    len: usize = 0,
+
+    fn write(self: *DescriptionEmitter, value: []const u8) void {
+        const end = self.len + value.len;
+        if (self.output) |output| {
+            @memcpy(output[self.len..end], value);
+        }
+        self.len = end;
+    }
+};
+
+fn decode_block_description(
+    raw: []const u8,
+    base_indent: usize,
+    style: BlockDescriptionStyle,
+    output: ?[]u8,
+) usize {
+    var last_nonblank_next: usize = 0;
+    var line_offset: usize = 0;
+    while (headerLineAt(raw, line_offset)) |line| {
+        line_offset = line.next;
+        if (!is_structural_blank(line.bytes)) last_nonblank_next = line.next;
+    }
+    if (last_nonblank_next == 0) return 0;
+
+    var emitter: DescriptionEmitter = .{ .output = output };
+    var previous_nonblank = false;
+    var first = true;
+    line_offset = 0;
+    while (line_offset < last_nonblank_next) {
+        const line = headerLineAt(raw, line_offset).?;
+        line_offset = line.next;
+        const nonblank = !is_structural_blank(line.bytes);
+        if (!first) {
+            const separator = switch (style) {
+                .literal_clip => "\n",
+                .folded_clip, .folded_strip => if (previous_nonblank and nonblank) " " else "\n",
+            };
+            emitter.write(separator);
+        }
+        if (nonblank) emitter.write(line.bytes[base_indent..]);
+        previous_nonblank = nonblank;
+        first = false;
+    }
+    switch (style) {
+        .folded_clip, .literal_clip => emitter.write("\n"),
+        .folded_strip => {},
+    }
+    return emitter.len;
+}
+
+const ClosingDelimiter = struct {
+    header_end: usize,
+    body_start: usize,
+};
+
+fn frontmatterHeaderStart(content: []const u8) ?usize {
+    if (std.mem.startsWith(u8, content, "---\r\n")) return 5;
+    if (std.mem.startsWith(u8, content, "---\n")) return 4;
+    if (std.mem.eql(u8, content, "---")) return 3;
+    return null;
+}
+
+const SkillMetadataScanner = struct {
+    offset: usize,
+    line_prefix: [4]u8 = undefined,
+    line_len: usize = 0,
+
+    fn init(header_start: usize) SkillMetadataScanner {
+        return .{ .offset = header_start };
+    }
+
+    fn scan(self: *SkillMetadataScanner, content: []const u8, complete: bool) bool {
+        while (self.offset < content.len) {
+            const byte = content[self.offset];
+            self.offset += 1;
+            if (byte == '\n') {
+                const closing = self.isClosingLine(true);
+                self.line_len = 0;
+                if (closing) return true;
+                continue;
+            }
+            if (self.line_len < self.line_prefix.len) {
+                self.line_prefix[self.line_len] = byte;
+            }
+            self.line_len += 1;
+        }
+        return complete and self.isClosingLine(false);
+    }
+
+    fn isClosingLine(self: SkillMetadataScanner, newline_terminated: bool) bool {
+        if (self.line_len == 3 and std.mem.eql(u8, self.line_prefix[0..3], "---")) return true;
+        return newline_terminated and
+            self.line_len == 4 and
+            std.mem.eql(u8, self.line_prefix[0..4], "---\r");
+    }
+};
+
+pub fn readMetadataPrefix(alloc: std.mem.Allocator, file: *std.Io.File, file_size: usize) ![]u8 {
+    var content: std.ArrayList(u8) = .empty;
+    defer content.deinit(alloc);
+    var chunk: [16 * 1024]u8 = undefined;
+    const readable_size = @min(file_size, max_frontmatter_bytes + 1);
+    var scanner: ?SkillMetadataScanner = null;
+    var metadata_complete = false;
+
+    while (content.items.len < readable_size) {
+        const wanted = @min(chunk.len, readable_size - content.items.len);
+        const read = try file.readPositionalAll(io_mod.getIo(), chunk[0..wanted], content.items.len);
+        if (read == 0) return error.UnexpectedEndOfFile;
+        try content.appendSlice(alloc, chunk[0..read]);
+
+        const file_complete = content.items.len == file_size;
+        if (scanner == null) {
+            if (content.items.len < 5 and !file_complete) continue;
+            const header_start = frontmatterHeaderStart(content.items) orelse {
+                metadata_complete = true;
+                break;
+            };
+            scanner = SkillMetadataScanner.init(header_start);
+        }
+        if (scanner.?.scan(content.items, file_complete)) {
+            metadata_complete = true;
+            break;
+        }
+    }
+    if (!metadata_complete and content.items.len < file_size) return error.StreamTooLong;
+    return try content.toOwnedSlice(alloc);
+}
+
+fn findClosingDelimiter(content: []const u8, header_start: usize) ?ClosingDelimiter {
+    var line_start = header_start;
+    while (line_start <= content.len) {
+        const newline_offset = std.mem.findScalar(u8, content[line_start..], '\n');
+        const line_end = if (newline_offset) |offset| line_start + offset else content.len;
+        const raw_line = content[line_start..line_end];
+        const line = if (newline_offset != null and raw_line.len > 0 and raw_line[raw_line.len - 1] == '\r')
+            raw_line[0 .. raw_line.len - 1]
+        else
+            raw_line;
+
+        if (std.mem.eql(u8, line, "---")) {
+            return .{
+                .header_end = line_start,
+                .body_start = if (newline_offset != null) line_end + 1 else line_end,
+            };
+        }
+        if (newline_offset == null) return null;
+        line_start = line_end + 1;
+    }
+    return null;
+}
+
+const ParsedRecognizedValue = struct {
+    value: []const u8,
+    invalid_cause: ?InvalidMetadataCause = null,
+};
+
+fn parseRecognizedValue(value: []const u8) ParsedRecognizedValue {
+    if (value.len > 0 and (value[0] == '|' or value[0] == '>')) {
+        return .{ .value = value, .invalid_cause = .unsupported_multiline };
+    }
+
+    const starts_with_quote = value.len > 0 and (value[0] == '\'' or value[0] == '"');
+    const ends_with_quote = value.len > 0 and (value[value.len - 1] == '\'' or value[value.len - 1] == '"');
+    if (starts_with_quote or ends_with_quote) {
+        if (value.len >= 2 and value[0] == value[value.len - 1]) {
+            return .{ .value = value[1 .. value.len - 1] };
+        }
+        return .{ .value = value, .invalid_cause = .malformed_quote };
+    }
+    return .{ .value = value };
+}
+
+fn setFirstInvalidCause(current: *?InvalidMetadataCause, cause: InvalidMetadataCause) void {
+    if (current.* == null) current.* = cause;
+}
+
+fn invalidTextCause(value: []const u8) ?InvalidMetadataCause {
+    if (!std.unicode.utf8ValidateSlice(value)) return .invalid_utf8;
+    for (value) |byte| {
+        if (byte < 0x20 or byte == 0x7f) return .control_byte;
+    }
+    return null;
+}
+
+pub fn invalidSkillNameCause(name: []const u8) ?InvalidMetadataCause {
+    if (name.len == 0) return .missing_name;
+    if (name.len > max_name_bytes) return .name_too_long;
+    if (invalidTextCause(name)) |cause| return cause;
+    validateManagedSkillName(name) catch return .invalid_name;
+    return null;
+}
+
+pub fn validateManagedSkillName(name: []const u8) !void {
+    if (name.len == 0 or name.len > max_name_bytes) return error.InvalidSkillName;
+    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return error.InvalidSkillName;
+    if (std.fs.path.isAbsolute(name)) return error.InvalidSkillName;
+    if (std.mem.findScalar(u8, name, '/') != null) return error.InvalidSkillName;
+    if (std.mem.findScalar(u8, name, '\\') != null) return error.InvalidSkillName;
+}
+
+test "parseSkillFile preserves inline metadata and bodies across supported header shapes" {
+    const cases = [_]struct {
+        content: []const u8,
+        name: []const u8,
+        description: ?[]const u8,
+        body: []const u8,
+    }{
+        .{
+            .content = "---\nname: my-skill\ndescription: Helps with testing\n---\n\n# My Skill\n\nDo the thing.",
+            .name = "my-skill",
+            .description = "Helps with testing",
+            .body = "# My Skill\n\nDo the thing.",
+        },
+        .{
+            .content = "---\nname: partial\n---\n\nBody here.",
+            .name = "partial",
+            .description = null,
+            .body = "Body here.",
+        },
+        .{
+            .content = "---\nignored\nname: known\nextra: value\ndescription: useful\n---\nBody",
+            .name = "known",
+            .description = "useful",
+            .body = "Body",
+        },
+        .{
+            .content = "---\nname: eof-close\n---",
+            .name = "eof-close",
+            .description = null,
+            .body = "",
+        },
+    };
+    for (cases) |case| {
+        const parsed = parseSkillFile(case.content);
+        try std.testing.expectEqual(MetadataStatus.valid, parsed.status);
+        try std.testing.expectEqualStrings(case.name, parsed.name.?);
+        if (case.description) |description| {
+            try std.testing.expectEqualStrings(description, parsed.description.?);
+        } else {
+            try std.testing.expect(parsed.description == null);
+        }
+        try std.testing.expectEqualStrings(case.body, parsed.body);
+    }
+}
+
+test "description blocks preserve folded literal and trailing newline semantics" {
+    try expectResolvedDescription(
+        "---\nname: folded\ndescription: >\n  Fold this\n  onto one line.\n\n  Keep this paragraph.\n---\nBody",
+        "Fold this onto one line.\n\nKeep this paragraph.\n",
+    );
+    try expectResolvedDescription(
+        "---\nname: folded-strip\ndescription: >-\n  Fold without\n  a trailing newline.\n---\nBody",
+        "Fold without a trailing newline.",
+    );
+    try expectResolvedDescription(
+        "---\nname: literal\ndescription: |\n  Keep this\n  on two lines.\n---\nBody",
+        "Keep this\non two lines.\n",
+    );
+    try expectResolvedDescription(
+        "---\r\nname: crlf\r\ndescription: |\r\n  first\r\n  second\r\n---\r\nBody",
+        "first\nsecond\n",
+    );
+    try expectResolvedDescription(
+        "---\nname: empty\ndescription: >\n\n---\nBody",
+        "",
+    );
+}
+
+test "description blocks return to top-level metadata and reject malformed structure" {
+    const valid = parseSkillFile(
+        "---\n" ++
+            "description: >-\n" ++
+            "  first\n" ++
+            "    extra indent\n" ++
+            "name: after-block\n" ++
+            "---\nBody",
+    );
+    try std.testing.expectEqual(MetadataStatus.valid, valid.status);
+    try std.testing.expectEqualStrings("after-block", valid.name.?);
+    try expectResolvedDescription(
+        "---\ndescription: >-\n  first\n    extra indent\nname: after-block\n---\nBody",
+        "first   extra indent",
+    );
+
+    const Case = struct {
+        content: []const u8,
+        cause: InvalidMetadataCause,
+    };
+    const cases = [_]Case{
+        .{
+            .content = "---\nname: unsupported\ndescription: >+\n  value\n---\n",
+            .cause = .unsupported_multiline,
+        },
+        .{
+            .content = "---\nname: >\n  block names stay invalid\n---\n",
+            .cause = .unsupported_multiline,
+        },
+        .{
+            .content = "---\nname: tabbed\ndescription: >\n\tvalue\n---\n",
+            .cause = .unsupported_multiline,
+        },
+        .{
+            .content = "---\nname: shallow\ndescription: >\n   first\n  smaller indent\n---\n",
+            .cause = .unsupported_multiline,
+        },
+        .{
+            .content = "---\nname: invalid-utf8\ndescription: >\n  bad\xff\n---\n",
+            .cause = .invalid_utf8,
+        },
+        .{
+            .content = "---\nname: control\ndescription: >\n  bad\x01\n---\n",
+            .cause = .control_byte,
+        },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqual(
+            MetadataStatus{ .invalid = case.cause },
+            parseSkillFile(case.content).status,
+        );
+    }
+}
+
+fn expectResolvedDescription(content: []const u8, expected: []const u8) !void {
+    const metadata = switch (resolveMetadata(parseSkillFile(content), "fallback")) {
+        .valid => |value| value,
+        .invalid => return error.TestExpectedValidMetadata,
+    };
+    const description = try std.testing.allocator.alloc(u8, metadata.description_len());
+    defer std.testing.allocator.free(description);
+    metadata.write_description(description);
+    try std.testing.expectEqualStrings(expected, description);
+}
+
+test "disable-model-invocation parses booleans and rejects duplicates or other values" {
+    const enabled = parseSkillFile("---\nname: user-only\ndisable-model-invocation: true\n---\nBody");
+    try std.testing.expectEqual(MetadataStatus.valid, enabled.status);
+    try std.testing.expect(enabled.disable_model_invocation);
+    switch (resolveMetadata(enabled, "fallback")) {
+        .valid => |metadata| try std.testing.expect(metadata.disable_model_invocation),
+        .invalid => return error.TestExpectedValidMetadata,
+    }
+    const quoted = parseSkillFile("---\nname: quoted\ndisable-model-invocation: \"false\"\n---\n");
+    try std.testing.expectEqual(MetadataStatus.valid, quoted.status);
+    try std.testing.expect(!quoted.disable_model_invocation);
+    try std.testing.expect(!parseSkillFile("---\nname: plain\n---\n").disable_model_invocation);
+    const Case = struct { content: []const u8, cause: InvalidMetadataCause };
+    for ([_]Case{
+        .{ .content = "---\nname: dup\ndisable-model-invocation: true\ndisable-model-invocation: false\n---\n", .cause = .duplicate_recognized_key },
+        .{ .content = "---\nname: word\ndisable-model-invocation: yes\n---\n", .cause = .invalid_boolean },
+        .{ .content = "---\nname: cased\ndisable-model-invocation: True\n---\n", .cause = .invalid_boolean },
+        .{ .content = "---\nname: empty\ndisable-model-invocation:\n---\n", .cause = .invalid_boolean },
+    }) |case| {
+        try std.testing.expectEqual(MetadataStatus{ .invalid = case.cause }, parseSkillFile(case.content).status);
+    }
+}
+
+test "parseSkillFile enforces hard metadata field bounds" {
+    const valid_name = "n" ** max_name_bytes;
+    const oversized_name = valid_name ++ "n";
+    const prefix = "---\nname: valid\ndescription: ";
+    const suffix = "\n---\n";
+    const valid_description = "d" ** (max_frontmatter_bytes - prefix.len - suffix.len);
+    const oversized_description = valid_description ++ "d";
+
+    const name_at_limit = parseSkillFile("---\nname: " ++ valid_name ++ "\n---\n");
+    try std.testing.expectEqual(MetadataStatus.valid, name_at_limit.status);
+    const name_over_limit = parseSkillFile("---\nname: " ++ oversized_name ++ "\n---\n");
+    try std.testing.expectEqual(
+        MetadataStatus{ .invalid = .name_too_long },
+        name_over_limit.status,
+    );
+
+    const description_at_limit = parseSkillFile(
+        prefix ++ valid_description ++ suffix,
+    );
+    try std.testing.expectEqual(MetadataStatus.valid, description_at_limit.status);
+    const description_over_limit = parseSkillFile(
+        prefix ++ oversized_description ++ suffix,
+    );
+    try std.testing.expectEqual(
+        MetadataStatus{ .invalid = .frontmatter_too_long },
+        description_over_limit.status,
+    );
+
+    const block_prefix = "---\nname: bounded\ndescription: >-\n  ";
+    const block_exact = "d" ** (max_frontmatter_bytes - block_prefix.len - suffix.len);
+    try std.testing.expectEqual(
+        MetadataStatus.valid,
+        parseSkillFile(block_prefix ++ block_exact ++ suffix).status,
+    );
+    try std.testing.expectEqual(
+        MetadataStatus{ .invalid = .frontmatter_too_long },
+        parseSkillFile(block_prefix ++ block_exact ++ "d" ++ suffix).status,
+    );
+}
+
+test "parseSkillFile normalizes CRLF delimiters and simply quoted values" {
+    const content = "---\r\nname: \"windows-newline\"\r\ndescription: 'quoted description'\r\n---\r\nBody";
+    const parsed = parseSkillFile(content);
+    try std.testing.expectEqual(MetadataStatus.valid, parsed.status);
+    try std.testing.expectEqualStrings("windows-newline", parsed.name.?);
+    try std.testing.expectEqualStrings("quoted description", parsed.description.?);
+    try std.testing.expectEqualStrings("Body", parsed.body);
+
+    const mixed = parseSkillFile("---\r\nname: mixed-endings\ndescription: mixed\r\n---\nBody");
+    try std.testing.expectEqual(MetadataStatus.valid, mixed.status);
+    try std.testing.expectEqualStrings("mixed-endings", mixed.name.?);
+    try std.testing.expectEqualStrings("mixed", mixed.description.?);
+    try std.testing.expectEqualStrings("Body", mixed.body);
+}
+
+test "resolveMetadata gives discovery and installation one validity result" {
+    const headerless_content = "# Headerless\n";
+    const headerless_parsed = parseSkillFile(headerless_content);
+    try std.testing.expectEqual(MetadataStatus.no_frontmatter, headerless_parsed.status);
+    try std.testing.expectEqualStrings(headerless_content, headerless_parsed.body);
+    const headerless = resolveMetadata(headerless_parsed, "headerless");
+    try std.testing.expectEqualStrings("headerless", headerless.valid.name);
+    try std.testing.expectEqualStrings("", headerless.valid.description);
+
+    const valid = resolveMetadata(
+        parseSkillFile("---\nname: review\ndescription: 'review helper'\n---\nbody"),
+        "fallback",
+    );
+    try std.testing.expectEqualStrings("review", valid.valid.name);
+    try std.testing.expectEqualStrings("review helper", valid.valid.description);
+
+    const malformed = resolveMetadata(
+        parseSkillFile("---\nname: first\nname: second\n---\nbody"),
+        "fallback",
+    );
+    try std.testing.expectEqual(InvalidMetadataCause.duplicate_recognized_key, malformed.invalid);
+
+    const unsafe_headerless = resolveMetadata(parseSkillFile("# Headerless\n"), "../unsafe");
+    try std.testing.expectEqual(InvalidMetadataCause.invalid_name, unsafe_headerless.invalid);
+}
+
+test "parseSkillFile classifies invalid recognized metadata and rejects indented continuations" {
+    const Case = struct {
+        content: []const u8,
+        cause: InvalidMetadataCause,
+        expected_name: ?[]const u8,
+    };
+    const cases = [_]Case{
+        .{
+            .content = "---\nname: unclosed",
+            .cause = .missing_closing_delimiter,
+            .expected_name = null,
+        },
+        .{
+            .content = "---\nname: prefixed-close\n---suffix\nBody",
+            .cause = .missing_closing_delimiter,
+            .expected_name = null,
+        },
+        .{
+            .content = "---\nname: bare-cr-close\n---\r",
+            .cause = .missing_closing_delimiter,
+            .expected_name = null,
+        },
+        .{
+            .content = "---\ndescription: missing name\n---\nBody",
+            .cause = .missing_name,
+            .expected_name = null,
+        },
+        .{
+            .content = "---\nname: \"\"\n---\nBody",
+            .cause = .missing_name,
+            .expected_name = "",
+        },
+        .{
+            .content = "---\nname: first\nname: second\n---\nBody",
+            .cause = .duplicate_recognized_key,
+            .expected_name = "second",
+        },
+        .{
+            .content = "---\nname: ../unsafe\n---\nBody",
+            .cause = .invalid_name,
+            .expected_name = "../unsafe",
+        },
+        .{
+            .content = "---\nname: \"unterminated\n---\nBody",
+            .cause = .malformed_quote,
+            .expected_name = "\"unterminated",
+        },
+        .{
+            .content = "---\nname: multiline\ndescription: |2\n---\nBody",
+            .cause = .unsupported_multiline,
+            .expected_name = "multiline",
+        },
+        .{
+            .content = "---\nname: invalid\xff\n---\nBody",
+            .cause = .invalid_utf8,
+            .expected_name = "invalid\xff",
+        },
+        .{
+            .content = "---\nname: control\x01byte\n---\nBody",
+            .cause = .control_byte,
+            .expected_name = "control\x01byte",
+        },
+        .{
+            .content = "---\nname: workflow\n  continued name\ndescription: helper\n---\nBody",
+            .cause = .unsupported_multiline,
+            .expected_name = "workflow",
+        },
+        .{
+            .content = "---\nname: workflow\ndescription: first line\n  continued description\n---\nBody",
+            .cause = .unsupported_multiline,
+            .expected_name = "workflow",
+        },
+        .{
+            .content = "---\nname: workflow\ndescription: first line\n  continued: description\n---\nBody",
+            .cause = .unsupported_multiline,
+            .expected_name = "workflow",
+        },
+        .{
+            .content = "---\nname: workflow\ndescription:\n  continued description\n---\nBody",
+            .cause = .unsupported_multiline,
+            .expected_name = "workflow",
+        },
+    };
+
+    for (cases) |case| {
+        const parsed = parseSkillFile(case.content);
+        switch (parsed.status) {
+            .invalid => |cause| try std.testing.expectEqual(case.cause, cause),
+            else => return error.TestExpectedInvalidMetadata,
+        }
+        if (case.expected_name) |expected_name| {
+            try std.testing.expectEqualStrings(expected_name, parsed.name.?);
+        } else {
+            try std.testing.expect(parsed.name == null);
+        }
+    }
+}
+
+test "parseSkillFile keeps fuzzed borrowed slices inside the input" {
+    try std.testing.fuzz({}, fuzzParseSkillFile, .{
+        .corpus = &.{
+            "",
+            "plain body",
+            "---\nname: valid\n---\nbody",
+            "---\r\nname: \"valid\"\r\n---\r\nbody",
+            "---\nname: quoted\ndescription: 'single line'\n---\nbody",
+            "---\nname: block\ndescription: >-\n  first line\n  second line\n---\nbody",
+        },
+    });
+}
+
+fn fuzzParseSkillFile(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [4096]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    const input = buffer[0..len];
+    const parsed = parseSkillFile(input);
+
+    try expectBorrowedSlice(input, parsed.body);
+    if (parsed.name) |name| try expectBorrowedSlice(input, name);
+    if (parsed.description) |description| {
+        try expectBorrowedSlice(input, description);
+        if (parsed.description_block) |block| {
+            try std.testing.expect(block.decoded_len <= input.len);
+            var decoded: [buffer.len]u8 = undefined;
+            block.decode_into(description, decoded[0..block.decoded_len]);
+        }
+    }
+}
+
+fn expectBorrowedSlice(input: []const u8, borrowed: []const u8) !void {
+    const input_start = @intFromPtr(input.ptr);
+    const input_end = input_start + input.len;
+    const borrowed_start = @intFromPtr(borrowed.ptr);
+    const borrowed_end = borrowed_start + borrowed.len;
+    try std.testing.expect(borrowed_start >= input_start);
+    try std.testing.expect(borrowed_end <= input_end);
+}
+
+test "validateManagedSkillName accepts plain names and rejects path shapes" {
+    try validateManagedSkillName("review");
+
+    const invalid_names = [_][]const u8{ "", ".", "..", "nested/name", "nested\\name", "/absolute" };
+    for (invalid_names) |name| {
+        try std.testing.expectError(error.InvalidSkillName, validateManagedSkillName(name));
+    }
+}
