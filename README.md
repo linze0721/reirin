@@ -79,3 +79,7 @@ zig fmt --check src/
 
 许可条款见 [LICENSE](LICENSE)，第三方声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)，详见 [HAND.md, 安全报告、许可与致谢](HAND.md#安全报告许可与致谢--security-license-and-credits)。\
 Terms are in [LICENSE](LICENSE) and third-party notices in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md); see [HAND.md, Security, License, and Credits](HAND.md#安全报告许可与致谢--security-license-and-credits).
+
+## 友链 / Links
+
+- [linux.do](https://linux.do)
