@@ -10,6 +10,7 @@ onMounted(() => { ready.value = true })
 useHead({ title: 'Nuxt agent · reirin examples', htmlAttrs: { lang: 'en' } })
 
 async function send() {
+  if (busy.value) return
   busy.value = true
   reply.value = ''
   status.value = 'Replying…'
@@ -33,13 +34,13 @@ async function send() {
   <main>
     <h1>Nuxt agent</h1>
     <p>A native libreirin agent in a Nitro route. Each request starts a new conversation.</p>
-    <form @submit.prevent="send">
+    <form :aria-busy="busy ? 'true' : undefined" @submit.prevent="send">
       <label for="prompt">Prompt</label><br>
       <textarea id="prompt" v-model="prompt" name="prompt" rows="3" cols="30" required maxlength="2000" /><br>
-      <button :disabled="!ready || busy">Send</button>
+      <button :disabled="!ready" :aria-disabled="busy ? 'true' : undefined">Send</button>
     </form>
     <p role="status">{{ status }}</p>
     <label for="reply">Reply</label><br>
-    <textarea id="reply" :value="reply" rows="12" cols="30" readonly />
+    <textarea id="reply" :value="reply" rows="12" cols="30" readonly :aria-busy="busy ? 'true' : undefined" />
   </main>
 </template>

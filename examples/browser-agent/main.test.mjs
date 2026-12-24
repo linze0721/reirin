@@ -8,9 +8,15 @@ const source = await readFile(new URL('./main.js', import.meta.url), 'utf8')
 const plain = (value) => JSON.parse(JSON.stringify(value))
 
 async function page({ baseUrl = 'http://localhost:11434/v1', model = 'llama3', key = '', fail = false, stopReason = 'stop', duringPrompt } = {}) {
-  const elements = Object.fromEntries(['form', 'button', '#reply', '#status', '#base-url', '#model', '#api-key'].map(
-    (name) => [name, { value: '', textContent: '', disabled: false }],
-  ))
+  const elements = Object.fromEntries(['form', 'button', '#reply', '#status', '#base-url', '#model', '#api-key'].map((name) => {
+    const attributes = new Map()
+    return [name, {
+      value: '', textContent: '', disabled: false, readOnly: false,
+      setAttribute(attr, value) { attributes.set(attr, String(value)) },
+      removeAttribute(attr) { attributes.delete(attr) },
+      getAttribute(attr) { return attributes.has(attr) ? attributes.get(attr) : null },
+    }]
+  }))
   elements['#base-url'].value = baseUrl
   elements['#model'].value = model
   elements['#api-key'].value = key
@@ -30,13 +36,14 @@ async function page({ baseUrl = 'http://localhost:11434/v1', model = 'llama3', k
     this.setExport('supportsJspi', () => true)
     this.setExport('createReirinAgent', async (options) => {
       const agent = {
-        options, closed: false,
+        options, closed: false, promptCalls: 0,
         async close() { this.closed = true },
         prompt() {
+          this.promptCalls += 1
           return {
             result: Promise.resolve({ stopReason }),
             async *[Symbol.asyncIterator]() {
-              duringPrompt?.(elements)
+              await duringPrompt?.(elements, () => submit({ preventDefault() {} }))
               if (fail) throw new Error(typeof fail === 'string' ? fail : 'Invalid key')
               yield { type: 'text_delta', delta: 'hello' }
             },
@@ -90,12 +97,35 @@ test('changing any connection field closes the old conversation', async () => {
 
 test('the fields are locked during the request and restored afterward', async () => {
   const app = await page({ duringPrompt(elements) {
-    for (const name of ['#base-url', '#model', '#api-key']) assert.equal(elements[name].disabled, true)
-    assert.equal(elements.button.disabled, true)
+    for (const name of ['#base-url', '#model', '#api-key']) {
+      assert.equal(elements[name].readOnly, true)
+      assert.equal(elements[name].disabled, false)
+    }
+    assert.equal(elements.button.disabled, false)
+    assert.equal(elements.button.getAttribute('aria-disabled'), 'true')
+    assert.equal(elements.form.getAttribute('aria-busy'), 'true')
+    assert.equal(elements['#reply'].getAttribute('aria-busy'), 'true')
   } })
   await app.submit()
-  for (const name of ['#base-url', '#model', '#api-key']) assert.equal(app.elements[name].disabled, false)
+  for (const name of ['#base-url', '#model', '#api-key']) {
+    assert.equal(app.elements[name].readOnly, false)
+    assert.equal(app.elements[name].disabled, false)
+  }
+  assert.equal(app.elements.button.disabled, false)
+  assert.equal(app.elements.button.getAttribute('aria-disabled'), null)
+  assert.equal(app.elements.form.getAttribute('aria-busy'), null)
+  assert.equal(app.elements['#reply'].getAttribute('aria-busy'), null)
   assert.equal(app.elements['#reply'].value, 'hello')
+})
+
+test('a duplicate submit while a request is in flight is ignored', async () => {
+  const app = await page({ async duringPrompt(_elements, submitAgain) {
+    await submitAgain()
+  } })
+  await app.submit()
+  assert.equal(app.agents.length, 1)
+  assert.equal(app.agents[0].promptCalls, 1)
+  assert.equal(app.elements.button.getAttribute('aria-disabled'), null)
 })
 
 test('a failed request reports the error and unlocks the form', async () => {
@@ -103,6 +133,10 @@ test('a failed request reports the error and unlocks the form', async () => {
   await app.submit()
   assert.equal(app.elements['#status'].textContent, 'Invalid key')
   assert.equal(app.elements.button.disabled, false)
+  assert.equal(app.elements.button.getAttribute('aria-disabled'), null)
+  assert.equal(app.elements.form.getAttribute('aria-busy'), null)
+  assert.equal(app.elements['#reply'].getAttribute('aria-busy'), null)
+  for (const name of ['#base-url', '#model', '#api-key']) assert.equal(app.elements[name].readOnly, false)
 })
 
 test('a refused request is not reported as a successful reply', async () => {
