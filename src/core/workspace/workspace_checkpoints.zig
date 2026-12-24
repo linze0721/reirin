@@ -99,7 +99,7 @@ pub const CheckpointRef = struct {
 };
 
 pub const CachedFile = struct {
-    inode: u64,
+    inode: std.Io.File.INode,
     size: u64,
     mtime: std.Io.Timestamp,
     ctime: std.Io.Timestamp,
