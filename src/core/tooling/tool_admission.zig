@@ -5557,6 +5557,45 @@ test "known reversible auto commands bypass the reviewer" {
     );
 }
 
+test "unsafe flags on reversible auto commands route to the auto classifier" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var fake = FakeAutoClassifier{};
+    const input = testInputWithClassifier(
+        permission_auto_classifier.Classifier.withOverride(
+            @ptrCast(&fake),
+            FakeAutoClassifier.classify,
+        ),
+    );
+    const unsafe_commands = [_][]const u8{
+        "git fetch --upload-pack=marker .",
+        "git fetch --upload-pack marker .",
+        "git fetch --force origin +HEAD:refs/heads/main",
+        "git status --untracked-files=all -c core.fsmonitor=marker",
+        "npm install --script-shell=marker",
+    };
+    for (unsafe_commands, 0..) |command, index| {
+        const arguments = try std.fmt.allocPrint(
+            arena_state.allocator(),
+            "{{\"action\":\"run\",\"command\":{f}}}",
+            .{std.json.fmt(command, .{})},
+        );
+        const outcome = try requestPermissionOutcome(
+            input,
+            arena_state.allocator(),
+            .{ .id = "unsafe-reversible", .name = "shell", .arguments_json = arguments },
+            .auto,
+            &.{},
+        );
+        try std.testing.expectEqual(ToolPermissionDecision.once, outcome.decision);
+        try std.testing.expectEqual(index + 1, fake.calls);
+        try std.testing.expectEqual(
+            command_admission.ShellAuthorizationSource.auto_classifier,
+            outcome.execution_authority.?.run_command.shell_allowed.source,
+        );
+    }
+}
+
 test "exact saved command state narrows configured allows but never configured denies" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
