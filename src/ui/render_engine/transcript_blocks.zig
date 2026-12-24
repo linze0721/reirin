@@ -2228,7 +2228,7 @@ const RenderedEntries = struct {
     target_entry_start_byte: ?usize,
 };
 
-const BlockSequenceState = struct {
+pub const BlockSequenceState = struct {
     previous_kind: ?TranscriptBlockKind = null,
     previous_ends_with_newline: bool = false,
     emitted_any: bool = false,
@@ -2256,10 +2256,22 @@ const BlockSequenceState = struct {
         self.emitted_any = true;
     }
 
-    fn finalNewlineCount(self: BlockSequenceState) u16 {
+    pub fn finalNewlineCount(self: BlockSequenceState) u16 {
         if (!self.emitted_any) return 0;
         return finalBlockTailNewlineCount(self.final_tail_newlines);
     }
+};
+
+pub const EntryRenderCacheSlot = struct {
+    byte_start: usize = 0,
+    byte_end: usize = 0,
+    sequence_after: BlockSequenceState = .{},
+};
+
+pub const RenderedEntriesSlice = struct {
+    bytes: []u8,
+    final_sequence: BlockSequenceState,
+    final_newlines_len: u16,
 };
 
 const RenderEntriesOptions = struct {
@@ -2498,6 +2510,104 @@ pub fn renderEntriesWithProjectionToBytes(
     return (try renderEntries(alloc, entries, cols, styles, .{
         .entry_actions = entry_actions,
     })).bytes;
+}
+
+/// Renders a contiguous suffix slice of `entries` starting from `initial_sequence`
+/// and `base_byte_offset`, recording per-entry uncapped byte offsets and trailing
+/// block-kind sequence state into `slots_out`.
+pub fn renderEntriesSliceWithSequence(
+    alloc: Allocator,
+    entries: []const TranscriptEntry,
+    initial_sequence: BlockSequenceState,
+    base_byte_offset: usize,
+    cols: u16,
+    styles: Styles,
+    entry_actions: []const EntryRenderAction,
+    slots_out: []EntryRenderCacheSlot,
+) !RenderedEntriesSlice {
+    std.debug.assert(slots_out.len == entries.len);
+    if (entry_actions.len > 0) {
+        std.debug.assert(entry_actions.len == entries.len);
+    }
+
+    const options: RenderEntriesOptions = .{
+        .entry_actions = entry_actions,
+    };
+
+    var builder: RenderEntriesBuilder = .{
+        .sequence = initial_sequence,
+    };
+    errdefer builder.deinit(alloc);
+
+    for (entries, 0..) |entry, entry_index| {
+        const byte_start = base_byte_offset + builder.out.items.len;
+        if (!isEntryVisibleInCompactPresentation(entry) or options.shouldOmit(entry_index, entry)) {
+            slots_out[entry_index] = .{
+                .byte_start = byte_start,
+                .byte_end = byte_start,
+                .sequence_after = builder.sequence,
+            };
+            continue;
+        }
+        if (options.overrideForEntry(entry_index, entry)) |override| {
+            const block = try normalizeRenderedBlockTail(
+                alloc,
+                override.kind,
+                override.bytes,
+            );
+            defer block.deinit(alloc);
+            if (!renderedBlockHasContent(block)) {
+                slots_out[entry_index] = .{
+                    .byte_start = byte_start,
+                    .byte_end = byte_start,
+                    .sequence_after = builder.sequence,
+                };
+                continue;
+            }
+            try builder.appendBlock(alloc, entry, block, options, override.line_provenance, null);
+            slots_out[entry_index] = .{
+                .byte_start = byte_start,
+                .byte_end = base_byte_offset + builder.out.items.len,
+                .sequence_after = builder.sequence,
+            };
+            continue;
+        }
+        const block = renderEntryToBlockForPresentationInterruptible(
+            alloc,
+            entry,
+            cols,
+            styles,
+            .compact,
+            null,
+        ) catch |err| switch (err) {
+            error.InputPending => unreachable,
+            else => |other| return other,
+        };
+        defer block.deinit(alloc);
+        if (!renderedBlockHasContent(block)) {
+            slots_out[entry_index] = .{
+                .byte_start = byte_start,
+                .byte_end = byte_start,
+                .sequence_after = builder.sequence,
+            };
+            continue;
+        }
+        try builder.appendBlock(alloc, entry, block, options, &.{}, null);
+        slots_out[entry_index] = .{
+            .byte_start = byte_start,
+            .byte_end = base_byte_offset + builder.out.items.len,
+            .sequence_after = builder.sequence,
+        };
+    }
+
+    const final_newlines_len = builder.sequence.finalNewlineCount();
+    const final_sequence = builder.sequence;
+    const rendered = try builder.finish(alloc);
+    return .{
+        .bytes = rendered.bytes,
+        .final_sequence = final_sequence,
+        .final_newlines_len = final_newlines_len,
+    };
 }
 
 pub fn renderedEntryStartLine(
