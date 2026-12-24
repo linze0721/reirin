@@ -19,23 +19,61 @@ pub const max_path_bytes = std.Io.Dir.max_path_bytes;
 const ring_slots = 64;
 const ring_buffer_bytes = 64 * 1024;
 const ring_max_line_bytes = 4 * 1024;
+const queue_alloc = std.heap.smp_allocator;
+const max_queue_records: usize = 1024;
+const max_queue_bytes: usize = 4 * 1024 * 1024;
+const max_retained_write_buffer_bytes: usize = 512 * 1024;
+const session_dir_cache_slots: usize = 16;
+const session_dir_positive_ttl_ns: i128 = 5 * std.time.ns_per_s;
+const session_dir_negative_ttl_ns: i128 = 200 * std.time.ns_per_ms;
 const RingEntry = struct {
     offset: u32 = 0,
     len: u16 = 0,
 };
+const QueueItem = struct {
+    path: []u8,
+    line: []u8,
+};
+const SessionDirCacheEntry = struct {
+    path_buf: [max_path_bytes]u8 = undefined,
+    path_len: usize = 0,
+    exists: bool = false,
+    checked_ns: i128 = 0,
+    last_used: u64 = 0,
+};
 var local_enabled = std.atomic.Value(bool).init(true);
-var mutex: std.Io.Mutex = .init;
+var config_mutex: std.Io.Mutex = .init;
 var override_path: [max_path_bytes]u8 = undefined;
 var override_len: usize = 0;
 var has_override_path: std.atomic.Value(bool) = .init(false);
-// Borrowed strings are accessed only under mutex. Keep the common gates
-// lock-free so rejected debug records never take the file writer's lock.
+// Borrowed strings are accessed only under config_mutex. Keep the common gates
+// lock-free so rejected debug records never take any lock.
 var debug_options: DebugOptions = .{};
 var minimum_level: std.atomic.Value(u8) = .init(@intFromEnum(std.log.Level.info));
 var log_stderr: std.atomic.Value(bool) = .init(false);
 var has_scope_filter: std.atomic.Value(bool) = .init(false);
 var has_debug_log_path: std.atomic.Value(bool) = .init(false);
 var bench: std.atomic.Value(bool) = .init(false);
+var session_dir_cache: [session_dir_cache_slots]SessionDirCacheEntry = @splat(.{});
+var session_dir_cache_len: usize = 0;
+var session_dir_cache_clock: u64 = 0;
+var queue_mutex: std.Io.Mutex = .init;
+var queue_cond: std.Io.Condition = .init;
+var flushed_cond: std.Io.Condition = .init;
+var queue_items: [max_queue_records]QueueItem = undefined;
+var queue_head: usize = 0;
+var queue_len: usize = 0;
+var queue_bytes: usize = 0;
+var enqueued_seq: u64 = 0;
+var flushed_seq: u64 = 0;
+var dropped_records: std.atomic.Value(u64) = .init(0);
+var writer_started: std.atomic.Value(bool) = .init(false);
+var writer_running: bool = false;
+var writer_stopping: bool = false;
+var writer_shutting_down: bool = false;
+var writer_thread: if (builtin.single_threaded) void else ?std.Thread = if (builtin.single_threaded) {} else null;
+var test_before_batch_write: if (builtin.is_test) ?*const fn () void else void = if (builtin.is_test) null else {};
+var test_stat_count: if (builtin.is_test) std.atomic.Value(u64) else void = if (builtin.is_test) .init(0) else {};
 var ring_buf: [ring_buffer_bytes]u8 = undefined;
 var ring_entries: [ring_slots]RingEntry = @splat(.{});
 var ring_write_pos: usize = 0;
@@ -45,9 +83,10 @@ var ring_busy = std.atomic.Value(bool).init(false);
 var ring_frozen = std.atomic.Value(bool).init(false);
 
 pub fn replaceDebugOptions(options: DebugOptions) DebugOptions {
+    flush();
     const io = io_mod.getIo();
-    mutex.lockUncancelable(io);
-    defer mutex.unlock(io);
+    config_mutex.lockUncancelable(io);
+    defer config_mutex.unlock(io);
     const previous = debug_options;
     debug_options = options;
     if (options.log_scopes) |scopes| {
@@ -69,8 +108,8 @@ pub fn replaceDebugOptions(options: DebugOptions) DebugOptions {
 /// values remain valid for the invocation, like the original parsed argv.
 pub fn childLoggingArgs(alloc: std.mem.Allocator, buffer: *[DebugOptions.max_args][]const u8) ![][]const u8 {
     const io = io_mod.getIo();
-    mutex.lockUncancelable(io);
-    defer mutex.unlock(io);
+    config_mutex.lockUncancelable(io);
+    defer config_mutex.unlock(io);
     const logging: DebugOptions = .{
         .log_level = debug_options.log_level,
         .log_scopes = debug_options.log_scopes,
@@ -111,9 +150,10 @@ pub fn setEnabled(value: bool) void {
 /// Copies a process override. A scoped connection destination takes precedence;
 /// otherwise this nonempty path wins over the process debug path.
 pub fn setLogPath(path: []const u8) void {
+    flush();
     const io = io_mod.getIo();
-    mutex.lockUncancelable(io);
-    defer mutex.unlock(io);
+    config_mutex.lockUncancelable(io);
+    defer config_mutex.unlock(io);
     if (path.len >= override_path.len or std.mem.findScalar(u8, path, 0) != null) return;
     @memcpy(override_path[0..path.len], path);
     override_len = path.len;
@@ -124,8 +164,8 @@ pub fn setLogPath(path: []const u8) void {
 /// callers that temporarily replace the override and must restore it exactly.
 pub fn logPathOverride(buffer: []u8) []const u8 {
     const io = io_mod.getIo();
-    mutex.lockUncancelable(io);
-    defer mutex.unlock(io);
+    config_mutex.lockUncancelable(io);
+    defer config_mutex.unlock(io);
     const len = @min(override_len, buffer.len);
     @memcpy(buffer[0..len], override_path[0..len]);
     return buffer[0..len];
@@ -138,25 +178,23 @@ fn safeSessionId(id: []const u8) bool {
 
 pub fn writeSpan(ctx: Context, record: otlp.SpanRecord) void {
     if (!diskEnabled(ctx)) return;
-    const bytes = encodeLocalSpan(std.heap.page_allocator, record) catch return;
-    defer std.heap.page_allocator.free(bytes);
-    writeLine(ctx, bytes);
+    const bytes = encodeLocalSpan(queue_alloc, record) catch return;
+    enqueueLineOwned(ctx, bytes);
 }
 
 pub fn writeLog(ctx: Context, record: otlp.LogRecord) void {
     if (!enabled() or !scopeAllowed(record.scope)) return;
-    const bytes = encodeLocalLog(std.heap.page_allocator, record) catch return;
-    defer std.heap.page_allocator.free(bytes);
+    const bytes = encodeLocalLog(queue_alloc, record) catch return;
     rememberLine(bytes);
     if (log_stderr.load(.acquire)) writeStderr(record);
-    writeLine(ctx, bytes);
+    enqueueLineOwned(ctx, bytes);
 }
 
 fn scopeAllowed(scope: []const u8) bool {
     if (!has_scope_filter.load(.acquire)) return true;
     const io = io_mod.getIo();
-    mutex.lockUncancelable(io);
-    defer mutex.unlock(io);
+    config_mutex.lockUncancelable(io);
+    defer config_mutex.unlock(io);
     const filter = debug_options.log_scopes orelse return true;
     var parts = std.mem.splitScalar(u8, filter, ',');
     while (parts.next()) |part| {
@@ -254,17 +292,66 @@ pub fn recentLines(out: *[64][]const u8) usize {
 /// `buffer`. Null without a session or explicit destination, when no home is
 /// available, or when the path does not fit. Creates nothing.
 pub fn currentPath(ctx: Context, buffer: []u8) ?[]const u8 {
+    return resolveLogPath(ctx, buffer, false);
+}
+
+fn resolveLogPath(ctx: Context, buffer: []u8, allow_negative_cache: bool) ?[]const u8 {
     const io = io_mod.getIo();
-    mutex.lockUncancelable(io);
-    defer mutex.unlock(io);
+    config_mutex.lockUncancelable(io);
+    defer config_mutex.unlock(io);
     var scratch: [max_path_bytes]u8 = undefined;
-    const path = logPath(ctx, &scratch) catch return null;
+    const path = logPath(ctx, &scratch, allow_negative_cache) catch return null;
     if (path.len > buffer.len) return null;
     @memcpy(buffer[0..path.len], path);
     return buffer[0..path.len];
 }
 
-fn logPath(ctx: Context, buffer: []u8) ![]const u8 {
+fn sessionDirExists(session_dir: []const u8, allow_negative_cache: bool) bool {
+    const now_ns = io_mod.nanoTimestamp();
+    var matched_index: ?usize = null;
+    for (session_dir_cache[0..session_dir_cache_len], 0..) |*entry, index| {
+        if (entry.path_len == session_dir.len and std.mem.eql(u8, entry.path_buf[0..entry.path_len], session_dir)) {
+            session_dir_cache_clock += 1;
+            entry.last_used = session_dir_cache_clock;
+            const age_ns = now_ns - entry.checked_ns;
+            if (entry.exists) {
+                if (age_ns >= 0 and age_ns < session_dir_positive_ttl_ns) return true;
+            } else if (allow_negative_cache and age_ns >= 0 and age_ns < session_dir_negative_ttl_ns) {
+                return false;
+            }
+            matched_index = index;
+            break;
+        }
+    }
+    if (comptime builtin.is_test) {
+        _ = test_stat_count.fetchAdd(1, .monotonic);
+    }
+    const stat = std.Io.Dir.cwd().statFile(io_mod.getIo(), session_dir, .{ .follow_symlinks = false }) catch null;
+    const exists = stat != null and stat.?.kind == .directory;
+    if (session_dir.len <= max_path_bytes) {
+        const slot = matched_index orelse blk: {
+            if (session_dir_cache_len < session_dir_cache_slots) {
+                defer session_dir_cache_len += 1;
+                break :blk session_dir_cache_len;
+            }
+            var oldest: usize = 0;
+            for (session_dir_cache[1..session_dir_cache_slots], 1..) |entry, index| {
+                if (entry.last_used < session_dir_cache[oldest].last_used) oldest = index;
+            }
+            break :blk oldest;
+        };
+        session_dir_cache_clock += 1;
+        var entry = &session_dir_cache[slot];
+        @memcpy(entry.path_buf[0..session_dir.len], session_dir);
+        entry.path_len = session_dir.len;
+        entry.exists = exists;
+        entry.checked_ns = now_ns;
+        entry.last_used = session_dir_cache_clock;
+    }
+    return exists;
+}
+
+fn logPath(ctx: Context, buffer: []u8, allow_negative_cache: bool) ![]const u8 {
     if (io_mod.scopedLogPath()) |path| return path;
     if (override_len != 0) return override_path[0..override_len];
     if (debug_options.telemetry_log) |path| return path;
@@ -274,21 +361,174 @@ fn logPath(ctx: Context, buffer: []u8) ![]const u8 {
     const session_dir = try std.fmt.bufPrint(buffer, "{s}/.reirin/sessions/{s}", .{ home, id });
     // Only a saved session owns a directory. Memory-only sessions (storage
     // unavailable or not yet persisted) must not create one for their logs.
-    const stat = std.Io.Dir.cwd().statFile(io_mod.getIo(), session_dir, .{ .follow_symlinks = false }) catch null;
-    if (stat != null and stat.?.kind == .directory) {
+    if (sessionDirExists(session_dir, allow_negative_cache)) {
         return std.fmt.bufPrint(buffer, "{s}/.reirin/sessions/{s}/logs/telemetry.jsonl", .{ home, id });
     }
     return std.fmt.bufPrint(buffer, "{s}/.reirin/logs/telemetry.jsonl", .{home});
 }
 
-fn writeLine(ctx: Context, bytes: []const u8) void {
+/// Drains all currently queued local telemetry records to disk.
+pub fn flush() void {
+    if (comptime builtin.single_threaded) return;
+    if (!writer_started.load(.acquire)) return;
     const io = io_mod.getIo();
-    mutex.lockUncancelable(io);
-    defer mutex.unlock(io);
-    if (!diskEnabled(ctx)) return;
-    var buffer: [max_path_bytes]u8 = undefined;
-    const path = logPath(ctx, &buffer) catch return;
-    appendLine(path, bytes, max_file_bytes) catch {};
+    queue_mutex.lockUncancelable(io);
+    defer queue_mutex.unlock(io);
+    const target_seq = enqueued_seq;
+    if (flushed_seq >= target_seq) return;
+    queue_cond.signal(io);
+    while (flushed_seq < target_seq and writer_running) {
+        flushed_cond.waitUncancelable(io, &queue_mutex);
+    }
+}
+
+/// Flushes all queued local telemetry records and stops the lazy writer thread.
+pub fn shutdown() void {
+    if (comptime builtin.single_threaded) return;
+    if (!writer_started.load(.acquire)) return;
+    const io = io_mod.getIo();
+    var thread_to_join: ?std.Thread = null;
+    {
+        queue_mutex.lockUncancelable(io);
+        defer queue_mutex.unlock(io);
+        while (writer_shutting_down) {
+            flushed_cond.waitUncancelable(io, &queue_mutex);
+        }
+        thread_to_join = writer_thread;
+        if (thread_to_join == null) return;
+        writer_thread = null;
+        writer_shutting_down = true;
+        writer_stopping = true;
+        queue_cond.signal(io);
+    }
+    thread_to_join.?.join();
+    {
+        queue_mutex.lockUncancelable(io);
+        defer queue_mutex.unlock(io);
+        writer_running = false;
+        writer_stopping = false;
+        writer_shutting_down = false;
+        writer_started.store(false, .release);
+        flushed_cond.broadcast(io);
+    }
+}
+
+fn enqueueLineOwned(ctx: Context, line: []u8) void {
+    if (!diskEnabled(ctx)) {
+        queue_alloc.free(line);
+        return;
+    }
+    var path_buf: [max_path_bytes]u8 = undefined;
+    const path = resolveLogPath(ctx, &path_buf, true) orelse {
+        queue_alloc.free(line);
+        return;
+    };
+    if (comptime builtin.single_threaded) {
+        defer queue_alloc.free(line);
+        appendLine(path, line, max_file_bytes) catch {};
+        return;
+    }
+    const owned_path = queue_alloc.dupe(u8, path) catch {
+        queue_alloc.free(line);
+        return;
+    };
+    const item_bytes = owned_path.len + line.len;
+    const io = io_mod.getIo();
+    queue_mutex.lockUncancelable(io);
+    defer queue_mutex.unlock(io);
+    if (writer_shutting_down or queue_len >= max_queue_records or (queue_len > 0 and queue_bytes + item_bytes > max_queue_bytes)) {
+        _ = dropped_records.fetchAdd(1, .monotonic);
+        queue_alloc.free(owned_path);
+        queue_alloc.free(line);
+        return;
+    }
+    if (!writer_running) {
+        writer_stopping = false;
+        writer_thread = std.Thread.spawn(.{}, writerMain, .{}) catch {
+            _ = dropped_records.fetchAdd(1, .monotonic);
+            queue_alloc.free(owned_path);
+            queue_alloc.free(line);
+            return;
+        };
+        writer_running = true;
+        writer_started.store(true, .release);
+    }
+    const tail = (queue_head + queue_len) % max_queue_records;
+    queue_items[tail] = .{ .path = owned_path, .line = line };
+    queue_len += 1;
+    queue_bytes += item_bytes;
+    enqueued_seq += 1;
+    queue_cond.signal(io);
+}
+
+fn writerMain() void {
+    const io = io_mod.getIo();
+    var drained: [max_queue_records]QueueItem = undefined;
+    var processed: [max_queue_records]bool = undefined;
+    var group_lines: std.ArrayList([]const u8) = .empty;
+    defer group_lines.deinit(queue_alloc);
+    var write_buf: std.ArrayList(u8) = .empty;
+    defer write_buf.deinit(queue_alloc);
+
+    while (true) {
+        var count: usize = 0;
+        var batch_seq: u64 = 0;
+        {
+            queue_mutex.lockUncancelable(io);
+            defer queue_mutex.unlock(io);
+            while (queue_len == 0 and !writer_stopping) {
+                queue_cond.waitUncancelable(io, &queue_mutex);
+            }
+            if (queue_len == 0 and writer_stopping) {
+                writer_running = false;
+                flushed_cond.broadcast(io);
+                return;
+            }
+            count = queue_len;
+            for (0..count) |idx| {
+                drained[idx] = queue_items[(queue_head + idx) % max_queue_records];
+            }
+            queue_head = (queue_head + count) % max_queue_records;
+            queue_len = 0;
+            queue_bytes = 0;
+            batch_seq = enqueued_seq;
+        }
+
+        if (comptime builtin.is_test) {
+            if (test_before_batch_write) |hook| hook();
+        }
+
+        @memset(processed[0..count], false);
+        for (0..count) |i| {
+            if (processed[i]) continue;
+            const target_path = drained[i].path;
+            group_lines.clearRetainingCapacity();
+            for (i..count) |j| {
+                if (!processed[j] and std.mem.eql(u8, drained[j].path, target_path)) {
+                    processed[j] = true;
+                    group_lines.append(queue_alloc, drained[j].line) catch {};
+                }
+            }
+            if (group_lines.items.len != 0) {
+                appendBatchWithBuffer(target_path, group_lines.items, max_file_bytes, &write_buf) catch {};
+            }
+        }
+
+        for (drained[0..count]) |item| {
+            queue_alloc.free(item.path);
+            queue_alloc.free(item.line);
+        }
+        if (write_buf.capacity > max_retained_write_buffer_bytes) {
+            write_buf.clearAndFree(queue_alloc);
+        }
+
+        {
+            queue_mutex.lockUncancelable(io);
+            defer queue_mutex.unlock(io);
+            if (batch_seq > flushed_seq) flushed_seq = batch_seq;
+            flushed_cond.broadcast(io);
+        }
+    }
 }
 
 fn openPrivateFile(dir: std.Io.Dir, name: []const u8) !std.Io.File {
@@ -327,6 +567,13 @@ fn openPrivateFile(dir: std.Io.Dir, name: []const u8) !std.Io.File {
 
 fn appendLine(path: []const u8, bytes: []const u8, cap: u64) !void {
     if (bytes.len >= cap) return error.RecordTooLarge;
+    var write_buf: std.ArrayList(u8) = .empty;
+    defer write_buf.deinit(queue_alloc);
+    try appendBatchWithBuffer(path, &.{bytes}, cap, &write_buf);
+}
+
+fn appendBatchWithBuffer(path: []const u8, lines: []const []const u8, cap: u64, write_buf: *std.ArrayList(u8)) !void {
+    if (lines.len == 0) return;
     const io = io_mod.getIo();
     const parent = std.fs.path.dirname(path) orelse ".";
     const dir = try std.Io.Dir.cwd().createDirPathOpen(io, parent, .{
@@ -345,18 +592,35 @@ fn appendLine(path: []const u8, bytes: []const u8, cap: u64) !void {
     var file_open = true;
     defer if (file_open) file.close(io);
     var size = (try file.stat(io)).size;
-    if (size > cap - bytes.len - 1) {
-        var backup_buffer: [max_path_bytes]u8 = undefined;
-        const backup = try std.fmt.bufPrint(&backup_buffer, "{s}.1", .{name});
-        file.close(io);
-        file_open = false;
-        try dir.rename(name, dir, backup, io);
-        file = try openPrivateFile(dir, name);
-        file_open = true;
-        size = 0;
+    var backup_buffer: [max_path_bytes]u8 = undefined;
+    write_buf.clearRetainingCapacity();
+
+    for (lines) |bytes| {
+        if (bytes.len >= cap) continue;
+        const record_bytes: u64 = bytes.len + 1;
+        if (size +| @as(u64, write_buf.items.len) +| record_bytes > cap) {
+            if (write_buf.items.len != 0) {
+                try file.writePositionalAll(io, write_buf.items, size);
+                size += write_buf.items.len;
+                write_buf.clearRetainingCapacity();
+            }
+            if (size +| record_bytes > cap) {
+                const backup = try std.fmt.bufPrint(&backup_buffer, "{s}.1", .{name});
+                file.close(io);
+                file_open = false;
+                try dir.rename(name, dir, backup, io);
+                file = try openPrivateFile(dir, name);
+                file_open = true;
+                size = 0;
+            }
+        }
+        try write_buf.ensureUnusedCapacity(queue_alloc, bytes.len + 1);
+        write_buf.appendSliceAssumeCapacity(bytes);
+        write_buf.appendAssumeCapacity('\n');
     }
-    try file.writePositionalAll(io, bytes, size);
-    try file.writePositionalAll(io, "\n", size + bytes.len);
+    if (write_buf.items.len != 0) {
+        try file.writePositionalAll(io, write_buf.items, size);
+    }
 }
 
 /// Caller owns the JSON object, without its JSONL newline.
@@ -630,6 +894,7 @@ test "telemetry process logs keep their ring without implicit files and honor ex
     try std.testing.expectEqualStrings(override, currentPath(.{}, &path_buffer).?);
     writeLog(.{}, record);
     writeSpan(.{}, operation);
+    flush();
     const override_bytes = try home.tmp.dir.readFileAlloc(std.testing.io, "explicit-override.jsonl", alloc, .limited(4096));
     defer alloc.free(override_bytes);
     try std.testing.expect(std.mem.find(u8, override_bytes, "process warning retained") != null);
@@ -643,6 +908,7 @@ test "telemetry process logs keep their ring without implicit files and honor ex
     try std.testing.expectEqualStrings(flag_path, currentPath(.{}, &path_buffer).?);
     writeLog(.{}, record);
     writeLog(.{}, .{ .time_unix_nano = 1, .level = .warn, .scope = "excluded", .body = "filtered warning" });
+    flush();
     const flag_bytes = try home.tmp.dir.readFileAlloc(std.testing.io, "explicit-flag.jsonl", alloc, .limited(4096));
     defer alloc.free(flag_bytes);
     try std.testing.expect(std.mem.find(u8, flag_bytes, "process warning retained") != null);
@@ -729,6 +995,7 @@ test "telemetry concurrent scoped log files isolate connections without changing
     first.join();
     first_joined = true;
     second.join();
+    flush();
     for (workers, &environments) |worker, *map| {
         if (worker.failure) |err| return err;
         try std.testing.expectEqualStrings(worker.ctx.session_id.?, map.get("SCOPED_PATH_TEST").?);
@@ -755,8 +1022,228 @@ test "telemetry concurrent scoped log files isolate connections without changing
         defer scope.deinit();
         telemetry.log(.info, "scoped-path-test", workers[0].ctx, "scoped destination survives a disabled process gate", .{});
     }
+    flush();
     const bytes = try test_env.readAbsoluteFile(scratch, workers[0].path, 16 * 1024);
     try std.testing.expect(std.mem.find(u8, bytes, "scoped destination survives a disabled process gate") != null);
     try std.testing.expect(io_mod.scopedLogPath() == null);
     try std.testing.expect(home.environ.get("SCOPED_PATH_TEST") == null);
+}
+
+test "telemetry queue full drops newest disk records without blocking and preserves panic ring" {
+    const alloc = std.testing.allocator;
+    const telemetry = @import("telemetry.zig");
+    const test_env = @import("../shared/test_env.zig");
+    var home: test_env.LeaseHome = undefined;
+    try home.install(alloc);
+    defer home.deinit(alloc);
+    const defaults = telemetry.overrideDebugForTest(.{});
+    defer defaults.restore();
+    var previous_buffer: [max_path_bytes]u8 = undefined;
+    const previous_path = logPathOverride(&previous_buffer);
+    defer setLogPath(previous_path);
+    const previous_enabled = local_enabled.load(.acquire);
+    setEnabled(true);
+    defer setEnabled(previous_enabled);
+    const previous_ephemeral = consent.isEphemeral();
+    consent.setEphemeral(false);
+    defer consent.setEphemeral(previous_ephemeral);
+
+    const path = try std.fs.path.join(alloc, &.{ home.home, "stalled.jsonl" });
+    defer alloc.free(path);
+    setLogPath(path);
+
+    ring_busy.store(false, .release);
+    ring_frozen.store(false, .release);
+    ring_write_pos = 0;
+    ring_count = 0;
+    ring_next = 0;
+    defer {
+        ring_frozen.store(false, .release);
+        ring_write_pos = 0;
+        ring_count = 0;
+        ring_next = 0;
+    }
+
+    const Stall = struct {
+        var entered: std.Io.Event = .unset;
+        var release: std.Io.Event = .unset;
+        var triggered: std.atomic.Value(bool) = .init(false);
+
+        fn hook() void {
+            if (triggered.cmpxchgStrong(false, true, .acq_rel, .monotonic) == null) {
+                const io = io_mod.getIo();
+                entered.set(io);
+                release.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } }) catch {};
+            }
+        }
+    };
+    Stall.entered = .unset;
+    Stall.release = .unset;
+    Stall.triggered.store(false, .release);
+    test_before_batch_write = Stall.hook;
+    defer {
+        test_before_batch_write = null;
+        Stall.release.set(std.testing.io);
+        flush();
+    }
+
+    const drops_before = dropped_records.load(.acquire);
+    writeLog(.{}, .{ .time_unix_nano = 1, .level = .info, .scope = "stall", .body = "trigger-stall" });
+    try Stall.entered.waitTimeout(std.testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+
+    const overflow_count = max_queue_records + 80;
+    for (0..overflow_count) |index| {
+        var body_buf: [32]u8 = undefined;
+        const body = try std.fmt.bufPrint(&body_buf, "burst-{d}", .{index});
+        writeLog(.{}, .{ .time_unix_nano = @intCast(index + 2), .level = .info, .scope = "stall", .body = body });
+    }
+
+    const drops_after = dropped_records.load(.acquire);
+    try std.testing.expect(drops_after - drops_before >= 80);
+
+    var lines: [64][]const u8 = undefined;
+    const remembered = recentLines(&lines);
+    try std.testing.expectEqual(@as(usize, 64), remembered);
+    var expected_first: [32]u8 = undefined;
+    var expected_last: [32]u8 = undefined;
+    const first_marker = try std.fmt.bufPrint(&expected_first, "burst-{d}", .{overflow_count - 64});
+    const last_marker = try std.fmt.bufPrint(&expected_last, "burst-{d}", .{overflow_count - 1});
+    try std.testing.expect(std.mem.find(u8, lines[0], first_marker) != null);
+    try std.testing.expect(std.mem.find(u8, lines[63], last_marker) != null);
+
+    test_before_batch_write = null;
+    Stall.release.set(std.testing.io);
+    flush();
+
+    const disk_bytes = try home.tmp.dir.readFileAlloc(std.testing.io, "stalled.jsonl", alloc, .limited(2 * 1024 * 1024));
+    defer alloc.free(disk_bytes);
+    try std.testing.expect(std.mem.find(u8, disk_bytes, "trigger-stall") != null);
+    try std.testing.expect(std.mem.find(u8, disk_bytes, "burst-0") != null);
+    try std.testing.expect(std.mem.find(u8, disk_bytes, last_marker) == null);
+}
+
+test "telemetry shutdown flushes queued logs and spans and writer stays lazy until disk write" {
+    const alloc = std.testing.allocator;
+    const telemetry = @import("telemetry.zig");
+    const test_env = @import("../shared/test_env.zig");
+    var home: test_env.LeaseHome = undefined;
+    try home.install(alloc);
+    defer home.deinit(alloc);
+    const defaults = telemetry.overrideDebugForTest(.{});
+    defer defaults.restore();
+    var previous_buffer: [max_path_bytes]u8 = undefined;
+    const previous_path = logPathOverride(&previous_buffer);
+    setLogPath("");
+    defer setLogPath(previous_path);
+    const previous_ephemeral = consent.isEphemeral();
+    defer consent.setEphemeral(previous_ephemeral);
+
+    // Ensure any earlier test's writer thread is stopped first.
+    telemetry.shutdown();
+    try std.testing.expect(!writer_started.load(.acquire));
+
+    // Ephemeral runs without an explicit path must never spawn the writer thread.
+    consent.setEphemeral(true);
+    telemetry.log(.info, "lazy", .{}, "ephemeral no-disk record", .{});
+    var ephemeral_span = telemetry.startSpan("ephemeral no-disk span", .{}, .internal);
+    ephemeral_span.end();
+    try std.testing.expect(!writer_started.load(.acquire));
+
+    // Enabling an explicit destination lazily spawns the writer and shutdown drains it.
+    const path = try std.fs.path.join(alloc, &.{ home.home, "shutdown-drain.jsonl" });
+    defer alloc.free(path);
+    consent.setEphemeral(false);
+    setLogPath(path);
+    try std.testing.expect(!writer_started.load(.acquire));
+
+    for (0..12) |index| {
+        telemetry.log(.info, "shutdown-test", .{}, "queued-log-{d}", .{index});
+        var s = telemetry.startSpan("queued-span", .{}, .internal);
+        s.attr("index", index);
+        s.end();
+    }
+    try std.testing.expect(writer_started.load(.acquire));
+
+    telemetry.shutdown();
+    try std.testing.expect(!writer_started.load(.acquire));
+
+    const bytes = try home.tmp.dir.readFileAlloc(std.testing.io, "shutdown-drain.jsonl", alloc, .limited(64 * 1024));
+    defer alloc.free(bytes);
+    var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
+    var count: usize = 0;
+    while (lines.next()) |_| count += 1;
+    try std.testing.expectEqual(@as(usize, 24), count);
+    try std.testing.expect(std.mem.find(u8, bytes, "queued-log-11") != null);
+    try std.testing.expect(std.mem.find(u8, bytes, "queued-span") != null);
+}
+
+test "telemetry batched rotation honors cap keeps one backup and preserves private mode" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+    defer std.testing.allocator.free(root);
+    const path = try std.fs.path.join(std.testing.allocator, &.{ root, "telemetry.jsonl" });
+    defer std.testing.allocator.free(path);
+
+    var write_buf: std.ArrayList(u8) = .empty;
+    defer write_buf.deinit(queue_alloc);
+    const batch = [_][]const u8{
+        "{\"a\":1}",
+        "{\"b\":2}",
+        "{\"c\":3}",
+        "{\"d\":4}",
+        "{\"e\":5}",
+    };
+    try appendBatchWithBuffer(path, &batch, 16, &write_buf);
+
+    const live = try tmp.dir.readFileAlloc(io, "telemetry.jsonl", std.testing.allocator, .limited(64));
+    defer std.testing.allocator.free(live);
+    const backup = try tmp.dir.readFileAlloc(io, "telemetry.jsonl.1", std.testing.allocator, .limited(64));
+    defer std.testing.allocator.free(backup);
+    try std.testing.expectEqualStrings("{\"e\":5}\n", live);
+    try std.testing.expectEqualStrings("{\"c\":3}\n{\"d\":4}\n", backup);
+    if (comptime builtin.os.tag != .windows) {
+        const stat = try tmp.dir.statFile(io, "telemetry.jsonl", .{});
+        const backup_stat = try tmp.dir.statFile(io, "telemetry.jsonl.1", .{});
+        try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), stat.permissions.toMode() & 0o777);
+        try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), backup_stat.permissions.toMode() & 0o777);
+    }
+}
+
+test "telemetry session dir cache avoids repeated stat calls and detects newly created dirs" {
+    const alloc = std.testing.allocator;
+    const telemetry = @import("telemetry.zig");
+    const test_env = @import("../shared/test_env.zig");
+    var home: test_env.LeaseHome = undefined;
+    try home.install(alloc);
+    defer home.deinit(alloc);
+    const defaults = telemetry.overrideDebugForTest(.{});
+    defer defaults.restore();
+    var previous_buffer: [max_path_bytes]u8 = undefined;
+    const previous_path = logPathOverride(&previous_buffer);
+    setLogPath("");
+    defer setLogPath(previous_path);
+
+    const ctx: Context = .{ .session_id = "cached-session" };
+    var path_buf: [max_path_bytes]u8 = undefined;
+
+    const before_unsaved = test_stat_count.load(.acquire);
+    for (0..10) |_| {
+        const resolved = resolveLogPath(ctx, &path_buf, true).?;
+        try std.testing.expect(std.mem.endsWith(u8, resolved, "/.reirin/logs/telemetry.jsonl"));
+    }
+    try std.testing.expectEqual(@as(u64, 1), test_stat_count.load(.acquire) - before_unsaved);
+
+    // Creating the session directory is detected immediately on currentPath and cached positively afterward.
+    try home.tmp.dir.createDirPath(std.testing.io, ".reirin/sessions/cached-session");
+    const detected = currentPath(ctx, &path_buf).?;
+    try std.testing.expect(std.mem.endsWith(u8, detected, "/.reirin/sessions/cached-session/logs/telemetry.jsonl"));
+
+    const before_saved = test_stat_count.load(.acquire);
+    for (0..10) |_| {
+        const resolved = resolveLogPath(ctx, &path_buf, true).?;
+        try std.testing.expect(std.mem.endsWith(u8, resolved, "/.reirin/sessions/cached-session/logs/telemetry.jsonl"));
+    }
+    try std.testing.expectEqual(@as(u64, 0), test_stat_count.load(.acquire) - before_saved);
 }

@@ -2176,6 +2176,7 @@ test "skill invocation preserves strict discovery diagnostics without a profile 
     );
     defer freeExecuteResult(alloc, result);
 
+    telemetry.flush();
     var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
     defer trace_file.close(io_mod.getIo());
     const trace = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);

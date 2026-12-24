@@ -555,6 +555,7 @@ test "assembly-fingerprint emits structured OTel span attribute and drift/reset 
     try std.testing.expect(obs_compact.window_reset);
     try std.testing.expectEqual(assembly_fingerprint.ResetReason.compaction_boundary, obs_compact.reset_reason);
 
+    otel.flush();
     const bytes = try test_env.readAbsoluteFile(alloc, path, 64 * 1024);
     defer alloc.free(bytes);
     try std.testing.expect(std.mem.find(u8, bytes, "assembly_window_reset") != null);

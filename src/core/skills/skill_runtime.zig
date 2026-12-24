@@ -3755,6 +3755,7 @@ test "skill diagnostic trace preserves every exact path as one escaped line" {
 
     traceDiagnostics("test", &diagnostics, .{});
 
+    telemetry.flush();
     const trace = try test_env.readAbsoluteFile(alloc, trace_path, 64 * 1024);
     defer alloc.free(trace);
     var lines = std.mem.tokenizeScalar(u8, trace, '\n');

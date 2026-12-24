@@ -3029,6 +3029,7 @@ test "user patch traces metadata without settings content" {
         .fast_mode = true,
     });
 
+    telemetry.flush();
     var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
     defer trace_file.close(io_mod.getIo());
     const trace = try io_mod.readFileToEnd(alloc, &trace_file, 8192);

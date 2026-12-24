@@ -3110,6 +3110,7 @@ test "atomic line deletion telemetry logs dropped backing without sensitive cont
 
     try std.testing.expect(try runtime.killRingState(&images).delete(alloc, .line_start));
 
+    telemetry.flush();
     const trace = try test_env.readAbsoluteFile(alloc, trace_path, 64 * 1024);
     defer alloc.free(trace);
     try std.testing.expect(std.mem.find(u8, trace, "placeholder backing dropped kind=paste id=7 backing_bytes=21 reason=atomic_line_delete") != null);

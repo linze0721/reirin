@@ -3504,6 +3504,7 @@ test "web_fetch transport traces stable stages and redact sensitive values" {
         scripted.dialer(),
     ));
 
+    telemetry.flush();
     var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
     defer trace_file.close(io_mod.getIo());
     const trace = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);

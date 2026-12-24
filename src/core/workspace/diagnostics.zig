@@ -374,6 +374,11 @@ pub fn snapshotProblems(ctx: telemetry.Context, out: []Problem) usize {
 /// Reads only `path`, never a sidecar or rotated backup. Stages may precede the
 /// completed root in JSONL (the core writes spans when they end).
 pub fn lastShutdown(path: []const u8) ?ShutdownReport {
+    telemetry.flush();
+    return lastShutdownNoFlush(path);
+}
+
+fn lastShutdownNoFlush(path: []const u8) ?ShutdownReport {
     var shutdown: ShutdownReader = .{};
     scanPath(path, &shutdown);
     return shutdown.report;
@@ -382,6 +387,7 @@ pub fn lastShutdown(path: []const u8) ?ShutdownReport {
 /// Finds the latest shutdown from the explicit destination, profile log and
 /// saved session telemetry files. Reading never starts telemetry or creates files.
 pub fn latestShutdown(alloc: std.mem.Allocator) ?ShutdownReport {
+    telemetry.flush();
     var latest: ?ShutdownReport = null;
     var path_buf: [telemetry.max_path_bytes]u8 = undefined;
     if (telemetry.currentPath(.{}, &path_buf)) |path| newestShutdown(&latest, path);
@@ -404,7 +410,7 @@ pub fn latestShutdown(alloc: std.mem.Allocator) ?ShutdownReport {
 }
 
 fn newestShutdown(latest: *?ShutdownReport, path: []const u8) void {
-    const report = lastShutdown(path) orelse return;
+    const report = lastShutdownNoFlush(path) orelse return;
     if (latest.* == null or report.recorded_at_ms > latest.*.?.recorded_at_ms) latest.* = report;
 }
 
@@ -462,6 +468,7 @@ fn snapshotCurrent(comptime T: type, ctx: telemetry.Context, out: []T, capacity:
 }
 
 fn scanCurrent(ctx: telemetry.Context, state: anytype) void {
+    telemetry.flush();
     var path_buf: [telemetry.max_path_bytes]u8 = undefined;
     const path = telemetry.currentPath(ctx, &path_buf) orelse return;
     scanPath(path, state);

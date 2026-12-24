@@ -1214,6 +1214,7 @@ test "provider request telemetry preserves parent actual status tokens and opt-i
         .cancel_flag = &cancelled,
     }, null, alloc);
     defer result.deinit(alloc);
+    otel.flush();
     const bytes = try test_env.readAbsoluteFile(alloc, path, 64 * 1024);
     defer alloc.free(bytes);
     try std.testing.expect(std.mem.find(u8, bytes, "credential-never-recorded") == null);

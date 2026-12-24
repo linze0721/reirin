@@ -2367,6 +2367,7 @@ pub fn countNeedle(haystack: []const u8, needle: []const u8) usize {
 }
 
 pub fn readTraceFile(alloc: Allocator, trace_path: []const u8, max_bytes: usize) ![]u8 {
+    otel.flush();
     var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
     defer trace_file.close(io_mod.getIo());
     return io_mod.readFileToEnd(alloc, &trace_file, max_bytes);

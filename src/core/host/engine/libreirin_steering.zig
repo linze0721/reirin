@@ -455,6 +455,7 @@ test "libreirin steering discard logs retain runtime session attribution" {
     try second.enqueue(alloc, .{ .text = @constCast("second pending message") });
     first.close(alloc, "cancelled");
     second.close(alloc, "cancelled");
+    telemetry.flush();
     for ([_]telemetry.Context{ first.telemetry_ctx, second.telemetry_ctx }) |ctx| {
         var path_buffer: [telemetry.max_path_bytes]u8 = undefined;
         const path = telemetry.currentPath(ctx, &path_buffer).?;

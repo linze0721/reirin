@@ -8010,6 +8010,7 @@ test "daemon theme facts own query writes and log each request failure and settl
     defer app.alloc.free(bytes);
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, bytes, "\x1b[c"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "\x1b]11;?\x1b\\"));
+    telemetry.flush();
     const logs = try app.tmp.dir.readFileAlloc(std.testing.io, "theme.jsonl", app.alloc, .limited(64 * 1024));
     defer app.alloc.free(logs);
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, logs, "theme_query_requested kind=response_fence"));

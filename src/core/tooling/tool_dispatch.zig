@@ -1369,6 +1369,7 @@ test "dispatchToolCall traces denied web_search without content or execution" {
     try std.testing.expectEqual(@as(usize, 1), unavailable_web_search_permission_count);
     try std.testing.expectEqual(@as(usize, 0), unavailable_web_search_execution_count);
 
+    telemetry.flush();
     var file = try std.Io.Dir.openFileAbsolute(std.testing.io, trace_path, .{});
     defer file.close(std.testing.io);
     const trace = try io_mod.readFileToEnd(alloc, &file, 8192);
