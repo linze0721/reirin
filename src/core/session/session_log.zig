@@ -1135,31 +1135,57 @@ fn presentationNeedsSpill(presentation: types.CommittedFilePresentation) !bool {
     return previous_bytes +| after_bytes > file_presentation_inline_max_bytes;
 }
 
+fn ensureWritableChildCapability(
+    alloc: Allocator,
+    dir: *io_mod.VerifiedDir,
+    capability: *?session_child_store.SessionChildCapability,
+    replace_ops: io_mod.DurableOps,
+) !*session_child_store.SessionChildCapability {
+    if (capability.* == null) {
+        const base = try io_mod.dirRealpathAlloc(alloc, dir.dir, ".");
+        defer mem_utils.free(alloc, base);
+        capability.* = if (builtin.is_test)
+            try session_child_store.SessionChildCapability.initForTesting(
+                alloc,
+                dir.dir,
+                base,
+                .writable,
+                .{ .replace_ops = replace_ops },
+            )
+        else
+            try session_child_store.SessionChildCapability.init(
+                alloc,
+                dir.dir,
+                base,
+                .writable,
+            );
+    }
+    return &capability.*.?;
+}
+
 /// Spills one result's oversized diff snapshots into the session result
 /// store, returning a copy whose presentation carries only the handle. Store
 /// or path failures keep the presentation inline so a hiccup cannot block the
-/// enclosing commit. `result_dir` is resolved lazily and reused across calls.
+/// enclosing commit. `capability` is opened lazily and reused across calls.
 fn spillResultFilePresentation(
     alloc: Allocator,
     dir: *io_mod.VerifiedDir,
-    result_dir: *?[]const u8,
+    capability: *?session_child_store.SessionChildCapability,
+    replace_ops: io_mod.DurableOps,
     result: types.PersistedToolResult,
 ) !types.PersistedToolResult {
     const presentation = result.committed_file_presentation orelse return result;
     if (!try presentationNeedsSpill(presentation)) return result;
-    if (result_dir.* == null) {
-        const base = io_mod.dirRealpathAlloc(alloc, dir.dir, ".") catch |err| {
-            const path_err: anyerror = err;
-            if (path_err == error.OutOfMemory) return error.OutOfMemory;
-            telemetry.event(.warn, "session", "diff_content_spill_unavailable", .{}, "err={s}; keeping presentation inline", .{@errorName(path_err)});
+    const managed = ensureWritableChildCapability(alloc, dir, capability, replace_ops) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            telemetry.event(.warn, "session", "diff_content_spill_unavailable", .{}, "err={s}; keeping presentation inline", .{@errorName(err)});
             return result;
-        };
-        defer mem_utils.free(alloc, base);
-        result_dir.* = try std.fs.path.join(alloc, &.{ base, "tool-results" });
-    }
-    const handle = result_store.storeDiffContent(
+        },
+    };
+    const handle = result_store.storeDiffContentManaged(
         alloc,
-        result_dir.*.?,
+        managed,
         result.tool_call_id,
         presentation.previous_content,
         presentation.after_content,
@@ -1213,7 +1239,8 @@ fn spillHistoryTurnFilePresentations(
     }
     if (!needs_spill) return turn;
 
-    var result_dir: ?[]const u8 = null;
+    var capability: ?session_child_store.SessionChildCapability = null;
+    defer if (capability) |*value| value.deinit();
     const steps = try alloc.alloc(types.ToolExecutionStep, execution.tool_steps.len);
     for (execution.tool_steps, 0..) |step, index| {
         steps[index] = step;
@@ -1229,7 +1256,7 @@ fn spillHistoryTurnFilePresentations(
         if (!step_needs_spill) continue;
         const results = try alloc.alloc(types.PersistedToolResult, step.tool_results.len);
         for (step.tool_results, 0..) |result, result_index| {
-            results[result_index] = try spillResultFilePresentation(alloc, dir, &result_dir, result);
+            results[result_index] = try spillResultFilePresentation(alloc, dir, &capability, .{}, result);
         }
         steps[index].tool_results = results;
     }
@@ -1280,6 +1307,15 @@ fn spillRecoveryCheckpointOutputs(
     dir: *io_mod.VerifiedDir,
     checkpoint: session_codec.RecoveryCheckpoint,
 ) !session_codec.RecoveryCheckpoint {
+    return spillRecoveryCheckpointOutputsWithOps(alloc, dir, checkpoint, .{});
+}
+
+fn spillRecoveryCheckpointOutputsWithOps(
+    alloc: Allocator,
+    dir: *io_mod.VerifiedDir,
+    checkpoint: session_codec.RecoveryCheckpoint,
+    replace_ops: io_mod.DurableOps,
+) !session_codec.RecoveryCheckpoint {
     var spills = false;
     scan: for (checkpoint.execution.tool_steps) |step| {
         for (step.tool_results) |result| {
@@ -1299,7 +1335,8 @@ fn spillRecoveryCheckpointOutputs(
     }
     if (!spills) return checkpoint;
 
-    var result_dir: ?[]const u8 = null;
+    var capability: ?session_child_store.SessionChildCapability = null;
+    defer if (capability) |*value| value.deinit();
     const steps = try alloc.alloc(types.ToolExecutionStep, checkpoint.execution.tool_steps.len);
     for (checkpoint.execution.tool_steps, 0..) |step, index| {
         steps[index] = step;
@@ -1321,7 +1358,7 @@ fn spillRecoveryCheckpointOutputs(
         if (!results_changed) continue;
         const results = try alloc.alloc(types.PersistedToolResult, step.tool_results.len);
         for (step.tool_results, 0..) |result, result_index| {
-            results[result_index] = try projectRecoveryResult(alloc, dir, &result_dir, result);
+            results[result_index] = try projectRecoveryResult(alloc, dir, &capability, replace_ops, result);
         }
         steps[index].tool_results = results;
     }
@@ -1333,7 +1370,8 @@ fn spillRecoveryCheckpointOutputs(
 fn projectRecoveryResult(
     alloc: Allocator,
     dir: *io_mod.VerifiedDir,
-    result_dir: *?[]const u8,
+    capability: *?session_child_store.SessionChildCapability,
+    replace_ops: io_mod.DurableOps,
     result: types.PersistedToolResult,
 ) !types.PersistedToolResult {
     var projected = result;
@@ -1344,19 +1382,16 @@ fn projectRecoveryResult(
         projected.output.len > recovery_checkpoint_inline_output_max_bytes and
         projected.output.len <= result_store.stored_text_max_bytes)
     {
-        if (result_dir.* == null) {
-            const base = io_mod.dirRealpathAlloc(alloc, dir.dir, ".") catch |err| {
-                const path_err: anyerror = err;
-                if (path_err == error.OutOfMemory) return error.OutOfMemory;
-                telemetry.event(.warn, "session", "recovery_checkpoint_spill_unavailable", .{}, "err={s}; keeping result inline", .{@errorName(path_err)});
+        const managed = ensureWritableChildCapability(alloc, dir, capability, replace_ops) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                telemetry.event(.warn, "session", "recovery_checkpoint_spill_unavailable", .{}, "err={s}; keeping result inline", .{@errorName(err)});
                 return projected;
-            };
-            defer mem_utils.free(alloc, base);
-            result_dir.* = try std.fs.path.join(alloc, &.{ base, "tool-results" });
-        }
-        const handle = result_store.storeLargeResult(
+            },
+        };
+        const handle = result_store.storeLargeResultManaged(
             alloc,
-            result_dir.*.?,
+            managed,
             result.tool_call_id,
             result.tool_name,
             result.output,
@@ -1376,7 +1411,7 @@ fn projectRecoveryResult(
         }
         projected.output = "";
     }
-    return spillResultFilePresentation(alloc, dir, result_dir, projected);
+    return spillResultFilePresentation(alloc, dir, capability, replace_ops, projected);
 }
 
 fn loadConversationPermissionState(
@@ -7074,11 +7109,12 @@ test "committed edit spill projection propagates allocation failure" {
             .after_content = content,
         },
     };
-    var result_dir: ?[]const u8 = "/unused-tool-results";
+    var capability: ?session_child_store.SessionChildCapability = null;
+    defer if (capability) |*value| value.deinit();
     var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
     try std.testing.expectError(
         error.OutOfMemory,
-        spillResultFilePresentation(failing.allocator(), &dir, &result_dir, result),
+        spillResultFilePresentation(failing.allocator(), &dir, &capability, .{}, result),
     );
     try std.testing.expect(failing.has_induced_failure);
 }
@@ -7101,11 +7137,12 @@ test "recovery checkpoint output spill propagates allocation failure" {
         .output_bytes = output.len,
         .stored_output_bytes = output.len,
     };
-    var result_dir: ?[]const u8 = null;
+    var capability: ?session_child_store.SessionChildCapability = null;
+    defer if (capability) |*value| value.deinit();
     var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
     try std.testing.expectError(
         error.OutOfMemory,
-        projectRecoveryResult(failing.allocator(), &dir, &result_dir, result),
+        projectRecoveryResult(failing.allocator(), &dir, &capability, .{}, result),
     );
 }
 
@@ -9489,4 +9526,119 @@ test "reloaded checkpoint records retained turns and active pre-compaction tool 
     try std.testing.expectEqual(@as(usize, 9), messages.items.len);
     try std.testing.expectEqualStrings("pre step", messages.items[4].content.?);
     try std.testing.expectEqualStrings("post step", messages.items[6].content.?);
+}
+
+test "multi-step recovery checkpoint spills scale linearly with step count" {
+    const sync_guard = io_mod.suppressDurableSyncForTest();
+    defer sync_guard.restore();
+    const alloc = std.testing.allocator;
+    var temp = try TempRoot.init(alloc);
+    defer temp.deinit(alloc);
+    var initial = try testState(alloc, "multi-step-checkpoint-spills", 10);
+    defer initial.deinit(alloc);
+    var loaded = try temp.root.startConversationSession(alloc, initial, .{});
+    defer loaded.deinit(alloc);
+
+    const Counter = struct {
+        file_syncs: usize = 0,
+        dir_syncs: usize = 0,
+
+        fn syncFile(ctx: ?*anyopaque, file: std.Io.File) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.file_syncs += 1;
+            try io_mod.syncFile(file);
+        }
+
+        fn syncDir(ctx: ?*anyopaque, dir: std.Io.Dir) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.dir_syncs += 1;
+            try io_mod.syncVerifiedDir(dir);
+        }
+    };
+
+    const step_count: usize = 5;
+    var calls: [step_count][1]types.ToolCall = undefined;
+    var results: [step_count][1]types.PersistedToolResult = undefined;
+    var steps: [step_count]types.ToolExecutionStep = undefined;
+    var call_ids: [step_count][]u8 = undefined;
+    var outputs: [step_count][]u8 = undefined;
+    var diffs: [step_count][]u8 = undefined;
+
+    for (0..step_count) |i| {
+        call_ids[i] = try std.fmt.allocPrint(alloc, "call-step-{d}", .{i});
+        outputs[i] = try alloc.alloc(u8, recovery_checkpoint_inline_output_max_bytes + 1);
+        @memset(outputs[i], @as(u8, 'a' + @as(u8, @intCast(i % 26))));
+        diffs[i] = try alloc.alloc(u8, file_presentation_inline_max_bytes + 1);
+        @memset(diffs[i], @as(u8, 'A' + @as(u8, @intCast(i % 26))));
+
+        calls[i][0] = .{ .id = call_ids[i], .name = "edit_file", .arguments_json = "{}" };
+        results[i][0] = .{
+            .tool_call_id = call_ids[i],
+            .tool_name = @constCast("edit_file"),
+            .status = .success,
+            .output = outputs[i],
+            .output_bytes = outputs[i].len,
+            .stored_output_bytes = outputs[i].len,
+            .committed_file_presentation = .{
+                .path = "src/step.zig",
+                .kind = .edited,
+                .lines = &.{},
+                .additions = 1,
+                .deletions = 1,
+                .truncated = false,
+                .previous_content = diffs[i],
+                .after_content = null,
+            },
+        };
+        steps[i] = .{
+            .assistant = @constCast("step"),
+            .tool_calls = &calls[i],
+            .tool_results = &results[i],
+        };
+    }
+    defer for (0..step_count) |i| {
+        alloc.free(call_ids[i]);
+        alloc.free(outputs[i]);
+        alloc.free(diffs[i]);
+    };
+
+    var counter = Counter{};
+    const counting_ops: io_mod.DurableOps = .{
+        .ctx = &counter,
+        .sync_file = Counter.syncFile,
+        .sync_dir = Counter.syncDir,
+    };
+
+    for (0..step_count) |i| {
+        const checkpoint: session_codec.RecoveryCheckpoint = .{
+            .turn_id = 1,
+            .user = .{ .text = @constCast("run multi-step turn") },
+            .assistant_source = @constCast(""),
+            .execution = .{ .tool_steps = steps[0 .. i + 1] },
+            .cause = .network_interrupted,
+            .action = .retrying_request,
+            .authority = .{ .provider = model_provider.ProviderId.boundForTest("local"), .model = @constCast("test/model") },
+            .requested_fast_mode = false,
+            .fast_mode = false,
+            .max_provider_attempts = 3,
+            .consumed_provider_attempts = 1,
+        };
+        var projection_arena = std.heap.ArenaAllocator.init(alloc);
+        defer mem_utils.deinit_arena(projection_arena);
+        const projected = try spillRecoveryCheckpointOutputsWithOps(
+            projection_arena.allocator(),
+            &loaded.log.dir,
+            checkpoint,
+            counting_ops,
+        );
+        try std.testing.expectEqual(i + 1, projected.execution.tool_steps.len);
+        const latest = projected.execution.tool_steps[i].tool_results[0];
+        try std.testing.expect(latest.output_handle != null);
+        try std.testing.expectEqual(@as(usize, 0), latest.output.len);
+        try std.testing.expect(latest.committed_file_presentation.?.content_handle != null);
+        // Each step adds exactly 1 large output and 1 oversized diff, so total
+        // durable syncs grow linearly (2 per step) rather than quadratically.
+        try std.testing.expectEqual(2 * (i + 1), counter.file_syncs);
+        try std.testing.expectEqual(2 * (i + 1), counter.dir_syncs);
+    }
 }

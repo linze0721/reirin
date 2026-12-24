@@ -845,6 +845,41 @@ pub const SessionChildCapability = struct {
         try validateName(name);
         if (self.impl.mode != .writable) return error.SessionChildReadOnly;
         try self.impl.resolveIndeterminate(kind);
+        return self.replaceValidated(alloc, kind, name, bytes);
+    }
+
+    /// Ensures a content-addressed managed file exists with the expected byte
+    /// length. Resolves any pending indeterminate commit on `kind` first,
+    /// returns early when `stat` confirms a valid private regular file of
+    /// length `bytes.len`, and otherwise atomically replaces the target.
+    pub fn ensureFileWithSize(
+        self: *SessionChildCapability,
+        alloc: Allocator,
+        kind: ManagedChildKind,
+        name: []const u8,
+        bytes: []const u8,
+    ) !ManagedEntry {
+        try validateName(name);
+        if (self.impl.mode != .writable) return error.SessionChildReadOnly;
+        try self.impl.resolveIndeterminate(kind);
+        if (self.stat(kind, name)) |existing| {
+            if (existing.size == bytes.len) {
+                return makeManagedEntry(self.impl, alloc, kind, name);
+            }
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
+        return self.replaceValidated(alloc, kind, name, bytes);
+    }
+
+    fn replaceValidated(
+        self: *SessionChildCapability,
+        alloc: Allocator,
+        kind: ManagedChildKind,
+        name: []const u8,
+        bytes: []const u8,
+    ) !ManagedEntry {
         const route_dir = (try self.impl.route(kind, true)).?;
         var entry = try makeManagedEntry(self.impl, alloc, kind, name);
         errdefer entry.deinit(alloc);
@@ -1728,4 +1763,137 @@ test "subagent control lock contention preserves the owner until release" {
     held = false;
     var acquired = try contender.acquireTimedAdvisoryLock(.subagent_control, "children.lock", 0);
     defer acquired.release();
+}
+
+test "ensureFileWithSize skips matching regular file and rewrites size mismatch" {
+    const sync_guard = io_mod.suppressDurableSyncForTest();
+    defer sync_guard.restore();
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var session = try openTestSession(alloc, &tmp);
+    defer session.dir.close(io_mod.getIo());
+    defer alloc.free(session.display_path);
+
+    const Counter = struct {
+        file_syncs: usize = 0,
+        dir_syncs: usize = 0,
+
+        fn syncFile(ctx: ?*anyopaque, file: std.Io.File) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.file_syncs += 1;
+            try io_mod.syncFile(file);
+        }
+
+        fn syncDir(ctx: ?*anyopaque, dir: std.Io.Dir) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.dir_syncs += 1;
+            try io_mod.syncVerifiedDir(dir);
+        }
+    };
+
+    var counter = Counter{};
+    var capability = try SessionChildCapability.initForTesting(
+        alloc,
+        session.dir,
+        session.display_path,
+        .writable,
+        .{
+            .replace_ops = .{
+                .ctx = &counter,
+                .sync_file = Counter.syncFile,
+                .sync_dir = Counter.syncDir,
+            },
+        },
+    );
+    defer capability.deinit();
+
+    const payload = "content-addressed-payload-0123456789";
+    for (0..4) |_| {
+        var entry = try capability.ensureFileWithSize(alloc, .tool_results, "artifact.txt", payload);
+        entry.deinit(alloc);
+    }
+    try std.testing.expectEqual(@as(usize, 1), counter.file_syncs);
+    try std.testing.expectEqual(@as(usize, 1), counter.dir_syncs);
+
+    // Truncating the target triggers an atomic rewrite on the next ensure call.
+    try capability.truncate(.tool_results, "artifact.txt", 5);
+    var repaired = try capability.ensureFileWithSize(alloc, .tool_results, "artifact.txt", payload);
+    defer repaired.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), counter.file_syncs);
+    try std.testing.expectEqual(@as(usize, 2), counter.dir_syncs);
+
+    var file = try capability.openFileReadOnly(alloc, .tool_results, "artifact.txt");
+    defer file.deinit();
+    const content = try file.readToEnd(alloc, 1024);
+    defer alloc.free(content);
+    try std.testing.expectEqualStrings(payload, content);
+
+    var ro = try capability.cloneReadOnly(alloc);
+    defer ro.deinit();
+    try std.testing.expectError(
+        error.SessionChildReadOnly,
+        ro.ensureFileWithSize(alloc, .tool_results, "artifact.txt", payload),
+    );
+}
+
+test "ensureFileWithSize resolves indeterminate state and propagates unsafe target errors" {
+    const sync_guard = io_mod.suppressDurableSyncForTest();
+    defer sync_guard.restore();
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var session = try openTestSession(alloc, &tmp);
+    defer session.dir.close(io_mod.getIo());
+    defer alloc.free(session.display_path);
+
+    var sync_state = FailFirstParentSync{};
+    var capability = try SessionChildCapability.initForTesting(
+        alloc,
+        session.dir,
+        session.display_path,
+        .writable,
+        .{
+            .replace_ops = .{
+                .ctx = &sync_state,
+                .sync_dir = FailFirstParentSync.syncDir,
+            },
+        },
+    );
+    defer capability.deinit();
+
+    const payload = "{\"id\":1}";
+    try std.testing.expectError(
+        error.SessionChildCommitIndeterminate,
+        capability.ensureFileWithSize(alloc, .tool_results, "1.json", payload),
+    );
+    try std.testing.expect(capability.hasIndeterminateEntry(.tool_results, "1.json"));
+
+    var resolved = try capability.ensureFileWithSize(alloc, .tool_results, "1.json", payload);
+    defer resolved.deinit(alloc);
+    try std.testing.expect(!capability.hasIndeterminateEntry(.tool_results, "1.json"));
+    try std.testing.expectEqual(@as(usize, 2), sync_state.calls);
+
+    if (comptime @import("builtin").os.tag != .windows) {
+        var results_dir = try session.dir.openDir(io_mod.getIo(), "tool-results", .{
+            .iterate = true,
+            .follow_symlinks = false,
+        });
+        defer results_dir.close(io_mod.getIo());
+        try results_dir.symLink(io_mod.getIo(), "1.json", "link.json", .{});
+        try std.testing.expectError(
+            error.SessionPathUnsafe,
+            capability.ensureFileWithSize(alloc, .tool_results, "link.json", payload),
+        );
+
+        var open_file = try results_dir.openFile(io_mod.getIo(), "1.json", .{ .mode = .read_write });
+        defer open_file.close(io_mod.getIo());
+        try open_file.setPermissions(io_mod.getIo(), std.Io.File.Permissions.fromMode(0o644));
+        try std.testing.expectError(
+            error.PrivateStatePermissionsUnsupported,
+            capability.ensureFileWithSize(alloc, .tool_results, "1.json", payload),
+        );
+    }
 }
