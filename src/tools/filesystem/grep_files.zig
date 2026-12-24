@@ -1311,3 +1311,26 @@ test "grep_files count mode reports exact matching lines beyond collection cap" 
     try std.testing.expectEqual(.success, result.status);
     try std.testing.expectEqualStrings("<grep pattern=\"needle\" count=\"2001\" files=\"1\"/>", result.body);
 }
+
+test "grep_files skips protected regular file and directory roots while matching sibling files" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    const sibling_file = try test_env.writeTempFileRealpath(alloc, &tmp, "logs/urgent/app.log", "reirin-marker public\n");
+    defer alloc.free(sibling_file);
+    const logs_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "logs");
+    defer alloc.free(logs_dir);
+
+    const args = try std.fmt.allocPrint(alloc, "{{\"pattern\":\"reirin-marker\",\"path\":\"{s}\",\"include\":\"urgent/**\"}}", .{logs_dir});
+    defer alloc.free(args);
+    var result = try dispatchGrepFilesRaw(alloc, workspace, args);
+    defer result.deinit(alloc);
+
+    try std.testing.expectEqual(.success, result.status);
+    try std.testing.expect(std.mem.find(u8, result.body, "reirin-marker public") != null);
+}

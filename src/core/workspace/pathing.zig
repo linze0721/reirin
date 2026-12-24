@@ -202,6 +202,106 @@ fn linuxDevice(major: u32, minor: u32) u64 {
         ((@as(u64, major) & ~@as(u64, 0xfff)) << 32);
 }
 
+pub fn pathIsWithinDir(candidate_raw: []const u8, root_raw: []const u8) bool {
+    const root = if (root_raw.len > 1) std.mem.trimEnd(u8, root_raw, "/\\") else root_raw;
+    const candidate = if (candidate_raw.len > 1) std.mem.trimEnd(u8, candidate_raw, "/\\") else candidate_raw;
+    if (root.len == 0 or candidate.len < root.len) return false;
+    if (std.mem.eql(u8, candidate, root)) return true;
+    if (!std.mem.startsWith(u8, candidate, root)) return false;
+    if (std.mem.eql(u8, root, "/")) return true;
+    const sep = candidate[root.len];
+    return sep == '/' or sep == '\\';
+}
+
+pub fn isWithinAnyDir(candidate_raw: []const u8, roots: []const []const u8) bool {
+    for (roots) |root| {
+        if (pathIsWithinDir(candidate_raw, root)) return true;
+    }
+    return false;
+}
+
+pub fn protectedHarnessRoots(arena: std.mem.Allocator, workspace_root: []const u8) ![]const []const u8 {
+    return protectedHarnessRootsWithHome(arena, workspace_root, io_mod.getenv("HOME") orelse io_mod.getenv("USERPROFILE"));
+}
+
+pub fn protectedHarnessRootsWithHome(
+    arena: std.mem.Allocator,
+    workspace_root: []const u8,
+    home_dir: ?[]const u8,
+) ![]const []const u8 {
+    const normalized_ws = if (workspace_root.len > 0)
+        try std.fs.path.resolve(arena, &.{workspace_root})
+    else
+        "";
+    const real_ws: ?[]const u8 = if (workspace_root.len > 0)
+        io_mod.realpathAlloc(arena, workspace_root) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => null,
+        }
+    else
+        null;
+
+    var roots: std.ArrayList([]const u8) = .empty;
+    errdefer roots.deinit(arena);
+
+    if (builtin_mod.os.tag != .windows) {
+        try appendProtectedRootIfOutsideWorkspace(arena, &roots, normalized_ws, real_ws, "/logs/agent");
+        try appendProtectedRootIfOutsideWorkspace(arena, &roots, normalized_ws, real_ws, "/root/.reirin");
+    }
+    if (home_dir) |home| {
+        if (home.len > 0) {
+            const home_reirin = try std.fs.path.resolve(arena, &.{ home, ".reirin" });
+            try appendProtectedRootIfOutsideWorkspace(arena, &roots, normalized_ws, real_ws, home_reirin);
+        }
+    }
+
+    return try roots.toOwnedSlice(arena);
+}
+
+fn appendProtectedRootIfOutsideWorkspace(
+    arena: std.mem.Allocator,
+    roots: *std.ArrayList([]const u8),
+    normalized_ws: []const u8,
+    real_ws: ?[]const u8,
+    protected_root: []const u8,
+) !void {
+    if (pathIsWithinDir(normalized_ws, protected_root)) return;
+    const real_protected: ?[]const u8 = io_mod.realpathAlloc(arena, protected_root) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => null,
+    };
+    if (real_protected) |real_root| {
+        if (real_ws) |ws| {
+            if (pathIsWithinDir(ws, real_root)) return;
+        }
+        if (pathIsWithinDir(normalized_ws, real_root)) return;
+    }
+    try appendUniquePath(arena, roots, protected_root);
+    if (real_protected) |real_root| {
+        try appendUniquePath(arena, roots, real_root);
+    }
+}
+
+fn appendUniquePath(
+    arena: std.mem.Allocator,
+    roots: *std.ArrayList([]const u8),
+    candidate: []const u8,
+) !void {
+    for (roots.items) |existing| {
+        if (std.mem.eql(u8, existing, candidate)) return;
+    }
+    try roots.append(arena, candidate);
+}
+
+pub fn isProtectedHarnessPath(
+    arena: std.mem.Allocator,
+    workspace_root: []const u8,
+    resolved_target: []const u8,
+) !bool {
+    const roots = try protectedHarnessRoots(arena, workspace_root);
+    return isWithinAnyDir(resolved_target, roots);
+}
+
 pub fn resolveWorkspacePath(
     arena: std.mem.Allocator,
     workspace_root: []const u8,
@@ -1961,4 +2061,26 @@ test "resolveWorkspacePath create judges dangling symlinks by their final target
     const resolved = try resolveWorkspacePath(arena, workspace, "inside-link", .create);
     const expected = try std.fs.path.join(arena, &.{ workspace, "inside-link" });
     try std.testing.expectEqualStrings(expected, resolved);
+}
+
+test "protectedHarnessRoots respects workspace inside protected directory exception" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const normal_roots = try protectedHarnessRootsWithHome(arena, "/app/project", "/tmp/reirin-test-home");
+    try std.testing.expect(isWithinAnyDir("/tmp/reirin-test-home/.reirin/canary.txt", normal_roots));
+    try std.testing.expect(!isWithinAnyDir("/tmp/reirin-test-home/.reirin-other/canary.txt", normal_roots));
+    if (builtin_mod.os.tag != .windows) {
+        try std.testing.expect(isWithinAnyDir("/logs/agent/run.log", normal_roots));
+        try std.testing.expect(!isWithinAnyDir("/logs/urgent/run.log", normal_roots));
+        try std.testing.expect(isWithinAnyDir("/root/.reirin/config.json", normal_roots));
+    }
+
+    const inside_home_reirin = try protectedHarnessRootsWithHome(arena, "/tmp/reirin-test-home/.reirin/sub", "/tmp/reirin-test-home");
+    try std.testing.expect(!isWithinAnyDir("/tmp/reirin-test-home/.reirin/canary.txt", inside_home_reirin));
+    if (builtin_mod.os.tag != .windows) {
+        try std.testing.expect(isWithinAnyDir("/logs/agent/run.log", inside_home_reirin));
+    }
 }

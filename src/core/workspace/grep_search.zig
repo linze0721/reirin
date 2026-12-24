@@ -80,6 +80,20 @@ pub fn countDirectoryMatchesWithDiscovery(
     return countDirectoryMatchesWithOptions(arena, workspace_root, absolute_root, pattern, case_insensitive, ignored_names, include, .{}, discovery_memo);
 }
 
+fn mergeExcludedRoots(
+    arena: Allocator,
+    workspace_root: []const u8,
+    extra_roots: []const []const u8,
+) ![]const []const u8 {
+    const protected_roots = try pathing.protectedHarnessRoots(arena, workspace_root);
+    if (extra_roots.len == 0) return protected_roots;
+    var combined: std.ArrayList([]const u8) = .empty;
+    errdefer combined.deinit(arena);
+    try combined.appendSlice(arena, protected_roots);
+    try combined.appendSlice(arena, extra_roots);
+    return try combined.toOwnedSlice(arena);
+}
+
 fn collectDirectoryMatchesWithOptions(
     arena: Allocator,
     workspace_root: []const u8,
@@ -96,9 +110,13 @@ fn collectDirectoryMatchesWithOptions(
 
     var truncated_reason: ?TruncatedReason = null;
     var stats: CandidateStats = .{ .cap = workspace_options.candidate_cap };
+    const excluded_roots = try mergeExcludedRoots(arena, workspace_root, workspace_options.excluded_absolute_roots);
+    if (pathing.isWithinAnyDir(absolute_root, excluded_roots)) {
+        return finishMatches(arena, &matches, null, stats);
+    }
 
     if (!workspace_options.force_fallback and !gitIgnoresRoot(arena, absolute_root)) git: {
-        const tracked = gitGrepTrackedMatches(arena, workspace_root, absolute_root, pattern, case_insensitive, include, &matches) catch |err| {
+        const tracked = gitGrepTrackedMatches(arena, workspace_root, absolute_root, pattern, case_insensitive, include, excluded_roots, &matches) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             telemetry.log(.warn, "core", .{}, "grep_files git grep fallback root_bytes={d} err={s}", .{ absolute_root.len, @errorName(err) });
             break :git;
@@ -110,20 +128,22 @@ fn collectDirectoryMatchesWithOptions(
             const untracked = try workspaceFileCandidates(arena, absolute_root, ignored_names, .{
                 .candidate_cap = workspace_options.candidate_cap,
                 .git_stdout_limit = workspace_options.git_stdout_limit,
+                .excluded_absolute_roots = excluded_roots,
                 .only_untracked = true,
             }, discovery_memo);
             stats.add(untracked.result);
-            truncated_reason = try scanCandidateList(arena, workspace_root, untracked.provider_root, untracked.result.files, pattern, case_insensitive, include, &matches);
+            truncated_reason = try scanCandidateList(arena, workspace_root, untracked.provider_root, untracked.result.files, pattern, case_insensitive, include, excluded_roots, &matches);
         }
 
         return finishMatches(arena, &matches, truncated_reason, stats);
     }
 
     var discovery_options = workspace_options;
+    discovery_options.excluded_absolute_roots = excluded_roots;
     discovery_options.include_untracked = true;
     const candidates = try workspaceFileCandidates(arena, absolute_root, ignored_names, discovery_options, discovery_memo);
     stats.add(candidates.result);
-    truncated_reason = try scanCandidateList(arena, workspace_root, candidates.provider_root, candidates.result.files, pattern, case_insensitive, include, &matches);
+    truncated_reason = try scanCandidateList(arena, workspace_root, candidates.provider_root, candidates.result.files, pattern, case_insensitive, include, excluded_roots, &matches);
 
     return finishMatches(arena, &matches, truncated_reason, stats);
 }
@@ -141,9 +161,13 @@ fn countDirectoryMatchesWithOptions(
 ) !CountResult {
     var count_result: CountResult = .{ .candidate_cap = workspace_options.candidate_cap };
     var stats: CandidateStats = .{ .cap = workspace_options.candidate_cap };
+    const excluded_roots = try mergeExcludedRoots(arena, workspace_root, workspace_options.excluded_absolute_roots);
+    if (pathing.isWithinAnyDir(absolute_root, excluded_roots)) {
+        return finishCount(count_result, stats);
+    }
 
     if (!workspace_options.force_fallback and !gitIgnoresRoot(arena, absolute_root)) git: {
-        const tracked = gitGrepTrackedCounts(arena, workspace_root, absolute_root, pattern, case_insensitive, include) catch |err| {
+        const tracked = gitGrepTrackedCounts(arena, workspace_root, absolute_root, pattern, case_insensitive, include, excluded_roots) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             telemetry.log(.warn, "core", .{}, "grep_files git grep count fallback root_bytes={d} err={s}", .{ absolute_root.len, @errorName(err) });
             break :git;
@@ -155,19 +179,21 @@ fn countDirectoryMatchesWithOptions(
         const untracked = try workspaceFileCandidates(arena, absolute_root, ignored_names, .{
             .candidate_cap = workspace_options.candidate_cap,
             .git_stdout_limit = workspace_options.git_stdout_limit,
+            .excluded_absolute_roots = excluded_roots,
             .only_untracked = true,
         }, discovery_memo);
         stats.add(untracked.result);
-        try countCandidateList(arena, workspace_root, untracked.provider_root, untracked.result.files, pattern, case_insensitive, include, &count_result);
+        try countCandidateList(arena, workspace_root, untracked.provider_root, untracked.result.files, pattern, case_insensitive, include, excluded_roots, &count_result);
 
         return finishCount(count_result, stats);
     }
 
     var discovery_options = workspace_options;
+    discovery_options.excluded_absolute_roots = excluded_roots;
     discovery_options.include_untracked = true;
     const candidates = try workspaceFileCandidates(arena, absolute_root, ignored_names, discovery_options, discovery_memo);
     stats.add(candidates.result);
-    try countCandidateList(arena, workspace_root, candidates.provider_root, candidates.result.files, pattern, case_insensitive, include, &count_result);
+    try countCandidateList(arena, workspace_root, candidates.provider_root, candidates.result.files, pattern, case_insensitive, include, excluded_roots, &count_result);
 
     return finishCount(count_result, stats);
 }
@@ -201,9 +227,15 @@ pub fn collectRegularFileRoot(
     case_insensitive: bool,
     include: ?glob_pattern.Pattern,
 ) !Result {
-    _ = workspace_root;
     var matches: std.ArrayList(Match) = .empty;
     errdefer matches.deinit(arena);
+
+    const excluded_roots = try pathing.protectedHarnessRoots(arena, workspace_root);
+    if (isProtectedRegularFileRoot(arena, absolute_path, excluded_roots)) {
+        return finishMatches(arena, &matches, null, .{
+            .cap = workspace_files.default_candidate_cap,
+        });
+    }
 
     if (include) |include_pattern| {
         if (!include_pattern.matchesBasename(std.fs.path.basename(absolute_path))) {
@@ -230,8 +262,11 @@ pub fn countRegularFileRoot(
     case_insensitive: bool,
     include: ?glob_pattern.Pattern,
 ) !CountResult {
-    _ = arena;
-    _ = workspace_root;
+    const excluded_roots = try pathing.protectedHarnessRoots(arena, workspace_root);
+    if (isProtectedRegularFileRoot(arena, absolute_path, excluded_roots)) {
+        return finishCount(.{}, .{ .cap = workspace_files.default_candidate_cap });
+    }
+
     if (include) |include_pattern| {
         if (!include_pattern.matchesBasename(std.fs.path.basename(absolute_path))) {
             return finishCount(.{}, .{ .cap = workspace_files.default_candidate_cap });
@@ -246,6 +281,13 @@ pub fn countRegularFileRoot(
         .count = 1,
         .cap = workspace_files.default_candidate_cap,
     });
+}
+
+fn isProtectedRegularFileRoot(arena: Allocator, absolute_path: []const u8, excluded_roots: []const []const u8) bool {
+    if (excluded_roots.len == 0) return false;
+    if (pathing.isWithinAnyDir(absolute_path, excluded_roots)) return true;
+    const resolved = io_mod.realpathAlloc(arena, absolute_path) catch return false;
+    return pathing.isWithinAnyDir(resolved, excluded_roots);
 }
 
 const CandidateStats = struct {
@@ -315,12 +357,14 @@ fn resolveCandidateFile(
     workspace_root: []const u8,
     provider_root: []const u8,
     candidate: []const u8,
+    excluded_roots: []const []const u8,
     absolute_match_buf: []u8,
 ) !?CandidateFile {
     const absolute_match = joinAbsolutePathScratch(absolute_match_buf, provider_root, candidate) catch |err| {
         telemetry.log(.warn, "core", .{}, "grep_files scan skipped root_bytes={d} path_bytes={d} err={s}", .{ provider_root.len, candidate.len, @errorName(err) });
         return null;
     };
+    if (pathing.isWithinAnyDir(absolute_match, excluded_roots)) return null;
     const entry_kind = candidateKind(absolute_match) catch |err| {
         telemetry.log(.warn, "core", .{}, "grep_files scan skipped path_bytes={d} err={s}", .{ absolute_match.len, @errorName(err) });
         return null;
@@ -332,6 +376,7 @@ fn resolveCandidateFile(
         telemetry.log(.warn, "core", .{}, "grep_files scan skipped path_bytes={d} err={s}", .{ absolute_match.len, @errorName(err) });
         return null;
     } orelse return null;
+    if (pathing.isWithinAnyDir(read_path, excluded_roots)) return null;
 
     return .{
         .display_path = absolute_match,
@@ -347,6 +392,7 @@ fn scanCandidateList(
     pattern: []const u8,
     case_insensitive: bool,
     include: ?glob_pattern.Pattern,
+    excluded_roots: []const []const u8,
     matches: *std.ArrayList(Match),
 ) !?TruncatedReason {
     for (candidates) |candidate| {
@@ -355,7 +401,7 @@ fn scanCandidateList(
         }
 
         var absolute_match_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const candidate_file = try resolveCandidateFile(arena, workspace_root, provider_root, candidate, absolute_match_buf[0..]) orelse continue;
+        const candidate_file = try resolveCandidateFile(arena, workspace_root, provider_root, candidate, excluded_roots, absolute_match_buf[0..]) orelse continue;
         const scan_result = scanFileAt(arena, candidate_file.display_path, candidate_file.read_path, pattern, case_insensitive, matches) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             telemetry.log(.warn, "core", .{}, "grep_files scan skipped path_bytes={d} err={s}", .{ candidate_file.display_path.len, @errorName(err) });
@@ -374,6 +420,7 @@ fn countCandidateList(
     pattern: []const u8,
     case_insensitive: bool,
     include: ?glob_pattern.Pattern,
+    excluded_roots: []const []const u8,
     count_result: *CountResult,
 ) !void {
     for (candidates) |candidate| {
@@ -382,7 +429,7 @@ fn countCandidateList(
         }
 
         var absolute_match_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const candidate_file = try resolveCandidateFile(arena, workspace_root, provider_root, candidate, absolute_match_buf[0..]) orelse continue;
+        const candidate_file = try resolveCandidateFile(arena, workspace_root, provider_root, candidate, excluded_roots, absolute_match_buf[0..]) orelse continue;
         const file_count = countFileAt(candidate_file.display_path, candidate_file.read_path, pattern, case_insensitive) catch |err| {
             telemetry.log(.warn, "core", .{}, "grep_files scan skipped path_bytes={d} err={s}", .{ candidate_file.display_path.len, @errorName(err) });
             continue;
@@ -409,6 +456,7 @@ fn gitGrepTrackedMatches(
     pattern: []const u8,
     case_insensitive: bool,
     include: ?glob_pattern.Pattern,
+    excluded_roots: []const []const u8,
     matches: *std.ArrayList(Match),
 ) !GitGrepMatchesResult {
     if (pattern.len == 0) return error.GitGrepUnsupported;
@@ -434,7 +482,7 @@ fn gitGrepTrackedMatches(
 
     switch (result.term) {
         .exited => |code| {
-            if (code == 0) return parseGitGrepMatches(arena, workspace_root, absolute_root, result.stdout, include, matches);
+            if (code == 0) return parseGitGrepMatches(arena, workspace_root, absolute_root, result.stdout, include, excluded_roots, matches);
             mem_utils.free(arena, result.stdout);
             if (code == 1) return .{};
             return error.GitGrepFailed;
@@ -453,6 +501,7 @@ fn gitGrepTrackedCounts(
     pattern: []const u8,
     case_insensitive: bool,
     include: ?glob_pattern.Pattern,
+    excluded_roots: []const []const u8,
 ) !CountResult {
     if (pattern.len == 0) return error.GitGrepUnsupported;
 
@@ -477,7 +526,7 @@ fn gitGrepTrackedCounts(
 
     switch (result.term) {
         .exited => |code| {
-            if (code == 0) return parseGitGrepCounts(arena, workspace_root, absolute_root, result.stdout, include);
+            if (code == 0) return parseGitGrepCounts(arena, workspace_root, absolute_root, result.stdout, include, excluded_roots);
             mem_utils.free(arena, result.stdout);
             if (code == 1) return .{};
             return error.GitGrepFailed;
@@ -495,6 +544,7 @@ fn parseGitGrepMatches(
     absolute_root: []const u8,
     raw: []const u8,
     include: ?glob_pattern.Pattern,
+    excluded_roots: []const []const u8,
     matches: *std.ArrayList(Match),
 ) !GitGrepMatchesResult {
     var result: GitGrepMatchesResult = .{};
@@ -531,7 +581,7 @@ fn parseGitGrepMatches(
         }
 
         const display_path = display_paths.get(path) orelse blk: {
-            const absolute_match = try validateMatchedGitFile(arena, workspace_root, absolute_root, path) orelse {
+            const absolute_match = try validateMatchedGitFile(arena, workspace_root, absolute_root, path, excluded_roots) orelse {
                 try skipped_paths.put(path, {});
                 continue;
             };
@@ -561,6 +611,7 @@ fn parseGitGrepCounts(
     absolute_root: []const u8,
     raw: []const u8,
     include: ?glob_pattern.Pattern,
+    excluded_roots: []const []const u8,
 ) !CountResult {
     var result: CountResult = .{};
     var skipped_paths = std.StringHashMap(void).init(arena);
@@ -586,7 +637,7 @@ fn parseGitGrepCounts(
             continue;
         };
         if (line_count == 0) continue;
-        if ((try validateMatchedGitFile(arena, workspace_root, absolute_root, path)) == null) {
+        if ((try validateMatchedGitFile(arena, workspace_root, absolute_root, path, excluded_roots)) == null) {
             try skipped_paths.put(path, {});
             continue;
         }
@@ -603,8 +654,10 @@ fn validateMatchedGitFile(
     workspace_root: []const u8,
     absolute_root: []const u8,
     path: []const u8,
+    excluded_roots: []const []const u8,
 ) !?[]const u8 {
     const absolute_match = std.fs.path.join(arena, &.{ absolute_root, path }) catch return error.OutOfMemory;
+    if (pathing.isWithinAnyDir(absolute_match, excluded_roots)) return null;
     const stat = std.Io.Dir.cwd().statFile(io_mod.getIo(), absolute_match, .{ .follow_symlinks = false }) catch |err| {
         telemetry.log(.warn, "core", .{}, "grep_files scan skipped path_bytes={d} err={s}", .{ absolute_match.len, @errorName(err) });
         return null;
@@ -622,6 +675,7 @@ fn validateMatchedGitFile(
         } orelse return null
     else
         absolute_match;
+    if (pathing.isWithinAnyDir(resolved_match, excluded_roots)) return null;
     var content_buf: [file_byte_cap + 1]u8 = undefined;
     if ((try readModelSafeContent(absolute_match, resolved_match, &content_buf, null, false)) == null) return null;
     return absolute_match;
@@ -1234,4 +1288,91 @@ test "grep search whole-file literal prefilter preserves line-scan results" {
     }
     try std.testing.expect(std.mem.find(u8, trace, workspace) == null);
     try std.testing.expect(std.mem.find(u8, trace, "needle") == null);
+}
+
+test "grep_search prunes excluded protected directories and symlinks in match and count modes" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    const canary = try test_env.writeTempFileRealpath(alloc, &tmp, "fake_logs/agent/run.log", "reirin-marker secret\n");
+    defer alloc.free(canary);
+    const sibling = try test_env.writeTempFileRealpath(alloc, &tmp, "fake_logs/urgent/run.log", "reirin-marker public\n");
+    defer alloc.free(sibling);
+
+    if (comptime builtin.os.tag != .windows) {
+        try tmp.dir.symLink(io_mod.getIo(), "agent/run.log", "fake_logs/link-run.log", .{});
+    }
+
+    const fake_logs = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "fake_logs");
+    defer alloc.free(fake_logs);
+    const protected_agent = try std.fs.path.join(alloc, &.{ fake_logs, "agent" });
+    defer alloc.free(protected_agent);
+    const excluded_roots = [_][]const u8{protected_agent};
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Searching parent with include="agent/**" finds nothing when agent/ is excluded.
+    const include_agent = try glob_pattern.Pattern.compile(arena, "agent/**");
+    const blocked_matches = try collectDirectoryMatchesWithOptions(
+        arena,
+        workspace,
+        fake_logs,
+        "reirin-marker",
+        false,
+        ignored_dirs.ignored_directory_names,
+        include_agent,
+        .{ .force_fallback = true, .excluded_absolute_roots = &excluded_roots },
+        null,
+    );
+    try std.testing.expectEqual(@as(usize, 0), blocked_matches.matches.len);
+
+    const blocked_count = try countDirectoryMatchesWithOptions(
+        arena,
+        workspace,
+        fake_logs,
+        "reirin-marker",
+        false,
+        ignored_dirs.ignored_directory_names,
+        include_agent,
+        .{ .force_fallback = true, .excluded_absolute_roots = &excluded_roots },
+        null,
+    );
+    try std.testing.expectEqual(@as(usize, 0), blocked_count.matching_lines);
+    try std.testing.expectEqual(@as(usize, 0), blocked_count.matching_files);
+
+    // Searching parent without include skips agent/ and symlink to agent/, but matches sibling urgent/run.log.
+    const sibling_matches = try collectDirectoryMatchesWithOptions(
+        arena,
+        workspace,
+        fake_logs,
+        "reirin-marker",
+        false,
+        ignored_dirs.ignored_directory_names,
+        null,
+        .{ .force_fallback = true, .excluded_absolute_roots = &excluded_roots },
+        null,
+    );
+    try std.testing.expectEqual(@as(usize, 1), sibling_matches.matches.len);
+    try std.testing.expectEqualStrings(sibling, sibling_matches.matches[0].absolute_path);
+
+    const sibling_count = try countDirectoryMatchesWithOptions(
+        arena,
+        workspace,
+        fake_logs,
+        "reirin-marker",
+        false,
+        ignored_dirs.ignored_directory_names,
+        null,
+        .{ .force_fallback = true, .excluded_absolute_roots = &excluded_roots },
+        null,
+    );
+    try std.testing.expectEqual(@as(usize, 1), sibling_count.matching_lines);
+    try std.testing.expectEqual(@as(usize, 1), sibling_count.matching_files);
 }

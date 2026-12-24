@@ -122,6 +122,20 @@ fn callWithWorkspaceOptions(ctx: tool_dispatch.DispatchContext, erased: tool_dis
         return .{ .success = try formatMatches(ctx.allocator, input.pattern, &.{}, false, false, workspace_files.default_candidate_cap, 0, ctx.max_list_entries) };
     };
     const root_relative = try pathing.workspaceRelativePath(arena, ctx.workspace_root, root.absolute);
+    const protected_roots = try pathing.protectedHarnessRoots(arena, ctx.workspace_root);
+    var excluded_roots_list: std.ArrayList([]const u8) = .empty;
+    defer excluded_roots_list.deinit(arena);
+    try excluded_roots_list.appendSlice(arena, protected_roots);
+    try excluded_roots_list.appendSlice(arena, workspace_options.excluded_absolute_roots);
+    const excluded_roots = excluded_roots_list.items;
+    if (pathing.isWithinAnyDir(root.absolute, excluded_roots)) {
+        if (input.mode == .count) {
+            try reportCountCodeResult(ctx, 0, false);
+            return .{ .success = try formatCount(ctx.allocator, input.pattern, 0, false, workspace_files.default_candidate_cap, 0) };
+        }
+        try reportMatchesCodeResult(ctx, &.{}, false);
+        return .{ .success = try formatMatches(ctx.allocator, input.pattern, &.{}, false, false, workspace_files.default_candidate_cap, 0, ctx.max_list_entries) };
+    }
     var compiled_pattern = glob_pattern.Pattern.compile(arena, static_base.pattern) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.PatternTooLong => return .{ .failure = try std.fmt.allocPrint(ctx.allocator, "glob_files field \"pattern\" must be at most {d} bytes", .{glob_pattern.max_pattern_bytes}) },
@@ -137,6 +151,7 @@ fn callWithWorkspaceOptions(ctx: tool_dispatch.DispatchContext, erased: tool_dis
     var skipped_overlong: usize = 0;
     const is_scoped_search_root = root_relative.len > 0 and !std.mem.eql(u8, root_relative, ".");
     var discovery_options = workspace_options;
+    discovery_options.excluded_absolute_roots = excluded_roots;
     discovery_options.include_untracked = is_scoped_search_root;
     discovery_options.force_fallback = discovery_options.force_fallback or is_scoped_search_root;
     discovery_options.include_hidden = discovery_options.include_hidden or shouldIncludeHidden(root_relative, input.pattern);
@@ -155,7 +170,7 @@ fn callWithWorkspaceOptions(ctx: tool_dispatch.DispatchContext, erased: tool_dis
         candidate_cap = discovered.candidate_cap;
         skipped_overlong = discovered.skipped_overlong;
         if (shouldMergeRootUntracked(root_relative, discovered, discovery_options)) {
-            const merged = mergeRootUntrackedCandidates(arena, root.absolute, ctx.ignored_list_entries, discovered) catch |err| {
+            const merged = mergeRootUntrackedCandidates(arena, root.absolute, ctx.ignored_list_entries, excluded_roots, discovered) catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
                 if (tool_result_errors.isFilesystemAccessDenied(err)) {
                     return .{ .failure = try tool_result_errors.filesystemAccessDeniedJson(ctx.allocator, "glob_files", root.absolute, err) };
@@ -394,6 +409,7 @@ fn mergeRootUntrackedCandidates(
     arena: Allocator,
     absolute_root: []const u8,
     ignored: []const []const u8,
+    excluded_roots: []const []const u8,
     discovered: workspace_files.Result,
 ) !MergedRootCandidates {
     var files: std.ArrayList([]const u8) = .empty;
@@ -418,6 +434,11 @@ fn mergeRootUntrackedCandidates(
             else => continue,
         }
         if (workspace_files.isIgnoredName(ignored, entry.name)) continue;
+        if (try workspace_files.isExcludedAbsolutePath(arena, absolute_root, entry.name, excluded_roots) or
+            (entry.kind == .sym_link and try workspace_files.isExcludedSymlinkTarget(arena, absolute_root, entry.name, excluded_roots)))
+        {
+            continue;
+        }
         if (seen.contains(entry.name)) continue;
         if (entry.name.len > workspace_files.max_relative_path_bytes) {
             skipped_overlong += 1;
@@ -931,4 +952,81 @@ test "glob_files static base rejects symlink escape from approved root" {
     try std.testing.expectEqual(.failure, result.status);
     try std.testing.expect(std.mem.find(u8, result.body, "PathOutsideWorkspace") != null);
     try std.testing.expect(std.mem.find(u8, result.body, "outside.txt") == null);
+}
+
+test "glob_files wildcard traversal prunes excluded protected subtrees while keeping siblings" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    const canary_reirin = try test_env.writeTempFileRealpath(alloc, &tmp, "fake_home/.reirin/canary_profile.txt", "REIRIN_HARNESS_CANARY_MARKER\n");
+    defer alloc.free(canary_reirin);
+    const sibling_reirin = try test_env.writeTempFileRealpath(alloc, &tmp, "fake_home/.reirin-notes/public.txt", "ok\n");
+    defer alloc.free(sibling_reirin);
+    const canary_agent = try test_env.writeTempFileRealpath(alloc, &tmp, "fake_logs/agent/stderr.log", "secret\n");
+    defer alloc.free(canary_agent);
+    const sibling_logs = try test_env.writeTempFileRealpath(alloc, &tmp, "fake_logs/urgent/app.log", "ok\n");
+    defer alloc.free(sibling_logs);
+
+    const fake_home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "fake_home");
+    defer alloc.free(fake_home);
+    const fake_logs = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "fake_logs");
+    defer alloc.free(fake_logs);
+    const protected_reirin = try std.fs.path.join(alloc, &.{ fake_home, ".reirin" });
+    defer alloc.free(protected_reirin);
+    const protected_agent = try std.fs.path.join(alloc, &.{ fake_logs, "agent" });
+    defer alloc.free(protected_agent);
+    const excluded_roots = [_][]const u8{ protected_reirin, protected_agent };
+
+    // Bypass 1: wildcard over parent directory matching .reir*/**/* skips .reirin but keeps sibling .reirin-notes.
+    {
+        var input = Input{
+            .pattern = try alloc.dupe(u8, ".reir*/**/*"),
+            .path = try alloc.dupe(u8, fake_home),
+        };
+        defer input.deinit(alloc);
+        const erased = tool_dispatch.ToolInput{ .ptr = &input, .deinit_fn = tool_dispatch.noopInputDeinit };
+        const result = try callWithWorkspaceOptions(.{
+            .allocator = alloc,
+            .permission_mode = .auto,
+            .workspace_root = workspace,
+            .max_list_entries = 10,
+        }, erased, .{ .excluded_absolute_roots = &excluded_roots });
+        defer result.deinit(alloc);
+        switch (result) {
+            .success => |body| {
+                try std.testing.expect(std.mem.find(u8, body, "canary_profile.txt") == null);
+                try std.testing.expect(std.mem.find(u8, body, "public.txt") != null);
+            },
+            else => try std.testing.expect(false),
+        }
+    }
+
+    // Bypass 2: wildcard over /logs matching *gent/**/* skips agent/ but keeps urgent/.
+    {
+        var input = Input{
+            .pattern = try alloc.dupe(u8, "*gent/**/*"),
+            .path = try alloc.dupe(u8, fake_logs),
+        };
+        defer input.deinit(alloc);
+        const erased = tool_dispatch.ToolInput{ .ptr = &input, .deinit_fn = tool_dispatch.noopInputDeinit };
+        const result = try callWithWorkspaceOptions(.{
+            .allocator = alloc,
+            .permission_mode = .auto,
+            .workspace_root = workspace,
+            .max_list_entries = 10,
+        }, erased, .{ .excluded_absolute_roots = &excluded_roots });
+        defer result.deinit(alloc);
+        switch (result) {
+            .success => |body| {
+                try std.testing.expect(std.mem.find(u8, body, "stderr.log") == null);
+                try std.testing.expect(std.mem.find(u8, body, "app.log") != null);
+            },
+            else => try std.testing.expect(false),
+        }
+    }
 }
