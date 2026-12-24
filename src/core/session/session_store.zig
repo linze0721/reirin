@@ -6746,6 +6746,7 @@ test "invalid/corrupt record skipping" {
     var latest = try ctx.store.latestReadOnlySummary(alloc);
     defer latest.deinit(alloc);
     try std.testing.expectEqualStrings("valid", latest.id);
+    telemetry.flush();
     var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
     defer trace_file.close(io_mod.getIo());
     const trace = try io_mod.readFileToEnd(alloc, &trace_file, 8192);
@@ -7207,6 +7208,7 @@ test "first write traces and maps shared layout failure" {
         return error.TestUnexpectedResult;
     } else |err| try std.testing.expectEqual(error.DurableLayoutFailed, err);
 
+    telemetry.flush();
     var trace_file = try std.Io.Dir.openFileAbsolute(
         io_mod.getIo(),
         trace_path,

@@ -4395,6 +4395,7 @@ test "automatic review trace preserves the typed unavailable cause without actio
         outcome.denial_reason.?,
     );
 
+    telemetry.flush();
     var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
     defer trace_file.close(io_mod.getIo());
     const trace = try io_mod.readFileToEnd(alloc, &trace_file, 8192);
@@ -6638,6 +6639,7 @@ test "permission telemetry audits configured session routine user review and ful
     try std.testing.expectEqual(@as(usize, 1), prompter.calls);
     try std.testing.expectEqual(@as(usize, 2), reviewer.calls);
 
+    telemetry.flush();
     var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), path, .{});
     defer file.close(io_mod.getIo());
     const bytes = try io_mod.readFileToEnd(alloc, &file, 128 * 1024);

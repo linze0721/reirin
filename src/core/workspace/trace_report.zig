@@ -504,6 +504,7 @@ pub fn writeClientSections(writer: *std.Io.Writer, sections: []const u8) !void {
 }
 
 fn writeTraceLogTail(selected: Locale, writer: *std.Io.Writer, alloc: std.mem.Allocator, path: []const u8) !void {
+    telemetry.flush();
     var file = std.Io.Dir.cwd().openFile(io_mod.getIo(), path, .{}) catch return;
     defer file.close(io_mod.getIo());
     const stat = file.stat(io_mod.getIo()) catch return;

@@ -980,6 +980,7 @@ test "web_fetch diagnostics omit credentials arguments and response content" {
     var result = try callWithRuntimeAndTransport(.{ .allocator = alloc, .telemetry_ctx = parent_ctx }, stackInput(&input), &runtime, transport.transport());
     defer result.deinit(alloc);
 
+    telemetry.flush();
     var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), telemetry_path, .{});
     defer file.close(io_mod.getIo());
     const records = try io_mod.readFileToEnd(alloc, &file, 64 * 1024);
