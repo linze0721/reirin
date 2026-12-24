@@ -7,6 +7,7 @@ const status = document.querySelector('#status')
 const fields = ['#base-url', '#model', '#api-key'].map((name) => document.querySelector(name))
 let agent
 let activeConnection
+let busy = false
 
 if (!supportsJspi()) {
   status.textContent = 'This browser does not support WebAssembly JSPI. Try desktop Chrome or Edge.'
@@ -30,10 +31,14 @@ function providerOptions(baseUrl, model, apiKey) {
 
 form.addEventListener('submit', async (event) => {
   event.preventDefault()
+  if (busy) return
+  busy = true
   const [baseUrl, model, apiKey] = fields.map((field) => field.value.trim())
   const connection = JSON.stringify([baseUrl, model, apiKey])
-  button.disabled = true
-  for (const field of fields) field.disabled = true
+  button.setAttribute('aria-disabled', 'true')
+  form.setAttribute('aria-busy', 'true')
+  reply.setAttribute('aria-busy', 'true')
+  for (const field of fields) field.readOnly = true
   reply.value = ''
   status.textContent = 'Replying…'
   try {
@@ -54,8 +59,11 @@ form.addEventListener('submit', async (event) => {
       ? 'Unable to reach the provider. Check the URL, key, CORS policy, and connection.'
       : error.message
   } finally {
-    button.disabled = false
-    for (const field of fields) field.disabled = false
+    busy = false
+    button.removeAttribute('aria-disabled')
+    form.removeAttribute('aria-busy')
+    reply.removeAttribute('aria-busy')
+    for (const field of fields) field.readOnly = false
   }
 })
 
