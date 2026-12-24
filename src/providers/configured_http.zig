@@ -1,6 +1,7 @@
 //! Transport, credential, and metadata-catalog plumbing shared by every
 //! configured-provider protocol adapter. Adapters own only their wire codec.
 const std = @import("std");
+const builtin = @import("builtin");
 const test_tier = @import("test_tier");
 const http_proxy = @import("http_proxy");
 const mem_utils = @import("../core/shared/mem_utils.zig");
@@ -395,6 +396,91 @@ fn phase_deadline(milliseconds: i64, caller: ?std.Io.Clock.Timestamp) std.Io.Clo
     return phase;
 }
 
+const shared_pool_allocator: Allocator = if (builtin.link_libc) std.heap.c_allocator else std.heap.smp_allocator;
+
+const SharedTransport = struct {
+    mutex: std.Io.Mutex = .init,
+    client: ?http_proxy.Client = null,
+    active_requests: usize = 0,
+    idle_ttl_ns: ?i96 = 60 * std.time.ns_per_s,
+
+    fn acquire(self: *SharedTransport) *http_proxy.Client {
+        const zio = io.getIo();
+        self.mutex.lockUncancelable(zio);
+        defer self.mutex.unlock(zio);
+        if (self.client == null) {
+            self.client = .{
+                .allocator = shared_pool_allocator,
+                .io = zio,
+                .connection_pool = .{ .idle_ttl_ns = self.idle_ttl_ns },
+            };
+        }
+        self.active_requests += 1;
+        return &self.client.?;
+    }
+
+    fn release(self: *SharedTransport) void {
+        const zio = io.getIo();
+        self.mutex.lockUncancelable(zio);
+        defer self.mutex.unlock(zio);
+        self.active_requests -= 1;
+    }
+
+    fn reset(self: *SharedTransport) void {
+        const zio = io.getIo();
+        self.mutex.lockUncancelable(zio);
+        defer self.mutex.unlock(zio);
+        if (self.client) |*client| {
+            if (self.active_requests == 0) {
+                client.deinit();
+                self.client = null;
+            } else {
+                client.connection_pool.drainIdle(client.io);
+            }
+        }
+    }
+
+    fn idleCount(self: *SharedTransport) usize {
+        const zio = io.getIo();
+        self.mutex.lockUncancelable(zio);
+        defer self.mutex.unlock(zio);
+        if (self.client) |*client| {
+            return client.connection_pool.idleCount(client.io);
+        }
+        return 0;
+    }
+
+    fn setIdleTtlNs(self: *SharedTransport, ttl_ns: ?i96) ?i96 {
+        const zio = io.getIo();
+        self.mutex.lockUncancelable(zio);
+        defer self.mutex.unlock(zio);
+        const previous = self.idle_ttl_ns;
+        self.idle_ttl_ns = ttl_ns;
+        if (self.client) |*client| {
+            client.connection_pool.mutex.lockUncancelable(client.io);
+            client.connection_pool.idle_ttl_ns = ttl_ns;
+            client.connection_pool.mutex.unlock(client.io);
+        }
+        return previous;
+    }
+};
+
+var shared_transport: SharedTransport = .{};
+
+/// Closes all pooled provider connections and resets the shared transport.
+/// Safe to call from process shutdown hooks and test teardown.
+pub fn resetSharedTransport() void {
+    shared_transport.reset();
+}
+
+fn isStaleKeepAliveHeadError(err: anyerror) bool {
+    return err == error.WriteFailed or
+        err == error.ReadFailed or
+        err == error.HttpConnectionClosing or
+        err == error.ConnectionResetByPeer or
+        err == error.TlsConnectionTruncated;
+}
+
 fn postUnmapped(
     alloc: Allocator,
     definition: *const Definition,
@@ -430,113 +516,141 @@ fn postUnmapped(
         header_count += 1;
     }
 
-    var client: http_proxy.Client = .{ .allocator = alloc, .io = io.getIo() };
-    defer client.deinit();
+    const client = shared_transport.acquire();
+    defer shared_transport.release();
     var uri = try std.Uri.parse(url);
     uri.scheme = if (std.ascii.eqlIgnoreCase(uri.scheme, "https")) "https" else if (std.ascii.eqlIgnoreCase(uri.scheme, "http")) "http" else return error.UnsupportedUriScheme;
-    var operation = client_mod.PostOperation{
-        .client = &client,
-        .uri = uri,
-        .authorization = authorization,
-        .extra_headers = extra_headers[0..header_count],
-    };
     try request.admission.admit();
-    var opened = client_mod.openBoundedPost(alloc, request.cancel_flag, phase_deadline(phase_limit_ms, request.deadline), &operation) catch |err| {
-        if (client.last_tls_error) |detail| {
-            var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
-            const host_name = if (uri.getHost(&host_buf)) |h| h.bytes else |_| "unknown";
-            telemetry.log(.warn, "provider", request.trace_ctx, "tls handshake failed host={s} err={s} detail={s}", .{ host_name, @errorName(err), detail });
-        }
-        return err;
-    };
-    defer opened.deinit(alloc);
-    const http = &opened.request.?;
-    var watch: client_mod.CancelWatch = .{};
-    defer watch.stop();
-    const head_deadline = phase_deadline(phase_limit_ms, request.deadline);
-    if (http.connection) |connection| try watch.start(request.cancel_flag, head_deadline, connection.stream_writer.stream);
-    http.transfer_encoding = .{ .content_length = payload.len };
-    var buffer: [8192]u8 = undefined;
-    if (request.cancel_flag.load(.seq_cst)) return error.Cancelled;
-    request.delivery.markPossiblySent();
-    var body = try http.sendBodyUnflushed(&buffer);
-    try body.writer.writeAll(payload);
-    try body.end();
-    if (http.connection) |connection| try connection.flush();
-    var response = http.receiveHead(&.{}) catch |err| {
-        // A sent request whose head never arrived is possibly billed; the
-        // agent's transient-failure policy retries it.
-        if (expired(head_deadline)) return error.ResponseHeadTimeout;
-        return err;
-    };
-    watch.stop();
-    request.attempt_evidence.http_status = response.head.status;
-    const not_event_stream = response.head.status == .ok and definition.protocol == .@"anthropic-messages" and
-        if (response.head.content_type) |value| !std.ascii.eqlIgnoreCase(
-            std.mem.trim(u8, value[0 .. std.mem.findScalar(u8, value, ';') orelse value.len], " \t"),
-            "text/event-stream",
-        ) else false;
-    const streaming = response.head.status == .ok and !not_event_stream;
-    // The idle bound arms only for a successful agent stream; error bodies
-    // keep their own short read deadline below.
-    if (streaming) if (idle_watch) |idle| {
-        idle.markProgress();
-        watch.idle = idle;
-    };
-    if (http.connection) |connection| try watch.start(request.cancel_flag, if (streaming) request.deadline else phase_deadline(phase_limit_ms, request.deadline), connection.stream_writer.stream);
-    var retry_after: ?u64 = null;
-    var response_headers = response.head.iterateHeaders();
-    while (response_headers.next()) |header| if (std.ascii.eqlIgnoreCase(header.name, "retry-after")) {
-        retry_after = std.fmt.parseUnsigned(u64, std.mem.trim(u8, header.value, " \t"), 10) catch null;
-        break;
-    };
-    var transfer: [64 * 1024]u8 = undefined;
-    const reader = response.reader(&transfer);
-    if (!streaming) {
-        var detail = reader.allocRemaining(alloc, .limited(64 * 1024)) catch |err| switch (err) {
-            error.StreamTooLong => try mem_utils.dupe(alloc, "Provider error response exceeded the local limit"),
-            else => return err,
+
+    var attempt: usize = 0;
+    while (true) : (attempt += 1) {
+        var operation = client_mod.PostOperation{
+            .client = client,
+            .uri = uri,
+            .authorization = authorization,
+            .extra_headers = extra_headers[0..header_count],
+            .reuse_connection = attempt == 0,
         };
-        errdefer mem_utils.free(alloc, detail);
-        if (token) |value| {
-            const redacted = try redaction.redact_error_detail(alloc, detail, value);
-            mem_utils.free(alloc, detail);
-            detail = redacted;
-        }
-        if (not_event_stream) {
-            const masked = try text_utils.maskSecrets(alloc, detail);
-            defer if (masked.ptr != detail.ptr) mem_utils.free(alloc, masked);
-            var excerpt = try text_utils.encodeTerminalSafeInline(alloc, masked, 200);
-            defer excerpt.deinit(alloc);
-            const notice = try std.fmt.allocPrint(alloc, "Expected an Anthropic Messages event stream. Check the configured provider endpoint. Response: {s}", .{excerpt.bytes});
-            // `masked` may alias detail, so its deferred check must use the
-            // original allocation even after we return the formatted notice.
-            mem_utils.free(alloc, detail);
-            return .{ .failed = .{ .kind = .provider_error, .http_status = .ok, .detail = notice, .ownership = .owned } };
-        }
-        const request_path = if (response.head.status == .not_found) blk: {
-            const path = try std.fmt.allocPrint(alloc, "{f}", .{http.uri.fmt(.{ .path = true })});
-            if (token) |value| {
-                defer mem_utils.free(alloc, path);
-                break :blk try redaction.redact_error_detail(alloc, path, value);
+        var opened = client_mod.openBoundedPost(alloc, request.cancel_flag, phase_deadline(phase_limit_ms, request.deadline), &operation) catch |err| {
+            if (operation.last_tls_error) |detail| {
+                var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
+                const host_name = if (uri.getHost(&host_buf)) |h| h.bytes else |_| "unknown";
+                telemetry.log(.warn, "provider", request.trace_ctx, "tls handshake failed host={s} err={s} detail={s}", .{ host_name, @errorName(err), detail });
             }
-            break :blk path;
-        } else null;
-        return .{ .failed = .{ .kind = .fromHttpStatus(response.head.status), .http_status = response.head.status, .detail = detail, .request_path = request_path, .retry_after_seconds = retry_after, .ownership = .owned } };
-    }
-    if (watch.idle) |idle| {
-        var progress_buffer: [64 * 1024]u8 = undefined;
-        var progress = client_mod.ProgressReader.init(reader, idle, &progress_buffer);
-        var result = try consume.consume_fn(consume.context, alloc, &progress.interface, request);
-        // A close-delimited body reads the watchdog's shutdown as a clean
-        // end; the stall still decides the outcome.
-        if (idle.didStall()) {
-            result.deinit(alloc);
-            return error.StreamStalled;
+            return err;
+        };
+        defer opened.deinit(alloc);
+        const http = &opened.request.?;
+        const reused = if (http.connection) |connection| connection.reused else false;
+        var exchange_completed = false;
+        var watch: client_mod.CancelWatch = .{};
+        defer {
+            watch.stop();
+            if (!exchange_completed or watch.didTrigger()) {
+                if (http.connection) |connection| connection.closing = true;
+            }
         }
+        const head_deadline = phase_deadline(phase_limit_ms, request.deadline);
+        if (http.connection) |connection| try watch.start(request.cancel_flag, head_deadline, connection.stream_writer.stream);
+        http.transfer_encoding = .{ .content_length = payload.len };
+        var buffer: [8192]u8 = undefined;
+        if (request.cancel_flag.load(.seq_cst)) return error.Cancelled;
+        request.delivery.markPossiblySent();
+        const response_or_err: anyerror!http_proxy.Client.Response = blk: {
+            var body = http.sendBodyUnflushed(&buffer) catch |err| break :blk err;
+            body.writer.writeAll(payload) catch |err| break :blk err;
+            body.end() catch |err| break :blk err;
+            if (http.connection) |connection| connection.flush() catch |err| break :blk err;
+            break :blk http.receiveHead(&.{});
+        };
+        var response = response_or_err catch |err| {
+            watch.stop();
+            if (http.connection) |connection| connection.closing = true;
+            if (reused and attempt == 0 and !watch.didTrigger() and !request.cancel_flag.load(.seq_cst) and !expired(head_deadline) and isStaleKeepAliveHeadError(err)) {
+                continue;
+            }
+            // A sent request whose head never arrived is possibly billed; the
+            // agent's transient-failure policy retries it.
+            if (expired(head_deadline)) return error.ResponseHeadTimeout;
+            return err;
+        };
+        watch.stop();
+        if (watch.didTrigger()) {
+            if (http.connection) |connection| connection.closing = true;
+        }
+        request.attempt_evidence.http_status = response.head.status;
+        const not_event_stream = response.head.status == .ok and definition.protocol == .@"anthropic-messages" and
+            if (response.head.content_type) |value| !std.ascii.eqlIgnoreCase(
+                std.mem.trim(u8, value[0 .. std.mem.findScalar(u8, value, ';') orelse value.len], " \t"),
+                "text/event-stream",
+            ) else false;
+        const streaming = response.head.status == .ok and !not_event_stream;
+        // The idle bound arms only for a successful agent stream; error bodies
+        // keep their own short read deadline below.
+        if (streaming) if (idle_watch) |idle| {
+            idle.markProgress();
+            watch.idle = idle;
+        };
+        if (http.connection) |connection| try watch.start(request.cancel_flag, if (streaming) request.deadline else phase_deadline(phase_limit_ms, request.deadline), connection.stream_writer.stream);
+        var retry_after: ?u64 = null;
+        var response_headers = response.head.iterateHeaders();
+        while (response_headers.next()) |header| if (std.ascii.eqlIgnoreCase(header.name, "retry-after")) {
+            retry_after = std.fmt.parseUnsigned(u64, std.mem.trim(u8, header.value, " \t"), 10) catch null;
+            break;
+        };
+        var transfer: [64 * 1024]u8 = undefined;
+        const reader = response.reader(&transfer);
+        if (!streaming) {
+            var detail = reader.allocRemaining(alloc, .limited(64 * 1024)) catch |err| switch (err) {
+                error.StreamTooLong => try mem_utils.dupe(alloc, "Provider error response exceeded the local limit"),
+                else => return err,
+            };
+            errdefer mem_utils.free(alloc, detail);
+            if (token) |value| {
+                const redacted = try redaction.redact_error_detail(alloc, detail, value);
+                mem_utils.free(alloc, detail);
+                detail = redacted;
+            }
+            if (not_event_stream) {
+                const masked = try text_utils.maskSecrets(alloc, detail);
+                defer if (masked.ptr != detail.ptr) mem_utils.free(alloc, masked);
+                var excerpt = try text_utils.encodeTerminalSafeInline(alloc, masked, 200);
+                defer excerpt.deinit(alloc);
+                const notice = try std.fmt.allocPrint(alloc, "Expected an Anthropic Messages event stream. Check the configured provider endpoint. Response: {s}", .{excerpt.bytes});
+                // `masked` may alias detail, so its deferred check must use the
+                // original allocation even after we return the formatted notice.
+                mem_utils.free(alloc, detail);
+                exchange_completed = true;
+                return .{ .failed = .{ .kind = .provider_error, .http_status = .ok, .detail = notice, .ownership = .owned } };
+            }
+            const request_path = if (response.head.status == .not_found) blk: {
+                const path = try std.fmt.allocPrint(alloc, "{f}", .{http.uri.fmt(.{ .path = true })});
+                if (token) |value| {
+                    defer mem_utils.free(alloc, path);
+                    break :blk try redaction.redact_error_detail(alloc, path, value);
+                }
+                break :blk path;
+            } else null;
+            exchange_completed = true;
+            return .{ .failed = .{ .kind = .fromHttpStatus(response.head.status), .http_status = response.head.status, .detail = detail, .request_path = request_path, .retry_after_seconds = retry_after, .ownership = .owned } };
+        }
+        if (watch.idle) |idle| {
+            var progress_buffer: [64 * 1024]u8 = undefined;
+            var progress = client_mod.ProgressReader.init(reader, idle, &progress_buffer);
+            var result = try consume.consume_fn(consume.context, alloc, &progress.interface, request);
+            // A close-delimited body reads the watchdog's shutdown as a clean
+            // end; the stall still decides the outcome.
+            if (idle.didStall()) {
+                result.deinit(alloc);
+                return error.StreamStalled;
+            }
+            exchange_completed = true;
+            return result;
+        }
+        const result = try consume.consume_fn(consume.context, alloc, reader, request);
+        exchange_completed = true;
         return result;
     }
-    return consume.consume_fn(consume.context, alloc, reader, request);
 }
 
 /// OpenAI-compatible backends shard their prompt cache per instance; the
@@ -1599,4 +1713,409 @@ test "cancellation wins over an armed stream idle bound" {
         canceller.join();
     }
     try std.testing.expectError(error.Cancelled, probe.post(alloc, server.server.socket.address.getPort(), .agent, 10_000));
+}
+
+test "PostOperation defaults keep_alive and reuse_connection to true" {
+    var dummy_client: http_proxy.Client = .{ .allocator = std.testing.allocator, .io = io.getIo() };
+    defer dummy_client.deinit();
+    const op = client_mod.PostOperation{
+        .client = &dummy_client,
+        .uri = try std.Uri.parse("http://127.0.0.1:8080/v1/responses"),
+        .authorization = null,
+    };
+    try std.testing.expect(op.keep_alive);
+    try std.testing.expect(op.reuse_connection);
+}
+
+const KeepAlivePoolServer = struct {
+    io_backend: std.Io.Threaded = .init_single_threaded,
+    server: std.Io.net.Server = undefined,
+    body: []const u8 = "data: ok\n\n",
+    close_after_first_on_conn: usize = 0,
+    first_conn_closed: std.Io.Event = .unset,
+    accept_count: std.atomic.Value(usize) = .init(0),
+    request_count: std.atomic.Value(usize) = .init(0),
+    stop: std.atomic.Value(bool) = .init(false),
+    thread: ?std.Thread = null,
+    worker_threads: [16]?std.Thread = .{null} ** 16,
+    worker_count: usize = 0,
+
+    fn start(self: *KeepAlivePoolServer, body: []const u8, close_after_first_on_conn: usize) !void {
+        self.* = .{ .body = body, .close_after_first_on_conn = close_after_first_on_conn };
+        const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        self.server = try address.listen(self.io_backend.io(), .{ .reuse_address = true });
+        self.thread = try std.Thread.spawn(.{}, acceptLoop, .{self});
+    }
+
+    fn acceptLoop(self: *KeepAlivePoolServer) void {
+        const sio = self.io_backend.io();
+        while (!self.stop.load(.seq_cst)) {
+            const conn = self.server.accept(sio) catch return;
+            if (self.stop.load(.seq_cst)) {
+                conn.close(sio);
+                return;
+            }
+            const conn_index = self.accept_count.fetchAdd(1, .seq_cst) + 1;
+            if (self.worker_count < self.worker_threads.len) {
+                const idx = self.worker_count;
+                self.worker_count += 1;
+                self.worker_threads[idx] = std.Thread.spawn(.{}, handleConn, .{ self, conn, conn_index }) catch {
+                    conn.close(sio);
+                    return;
+                };
+            } else {
+                handleConn(self, conn, conn_index);
+            }
+        }
+    }
+
+    fn handleConn(self: *KeepAlivePoolServer, conn: std.Io.net.Stream, conn_index: usize) void {
+        const sio = self.io_backend.io();
+        defer {
+            conn.close(sio);
+            if (self.close_after_first_on_conn != 0 and conn_index == self.close_after_first_on_conn) {
+                self.first_conn_closed.set(io.getIo());
+            }
+        }
+        var rbuf: [4096]u8 = undefined;
+        var reader = conn.reader(sio, &rbuf);
+        var served_on_conn: usize = 0;
+        while (!self.stop.load(.seq_cst)) {
+            var head_buf: [4096]u8 = undefined;
+            var head_len: usize = 0;
+            while (head_len < head_buf.len) {
+                head_buf[head_len] = reader.interface.takeByte() catch return;
+                head_len += 1;
+                if (std.mem.endsWith(u8, head_buf[0..head_len], "\r\n\r\n")) break;
+            }
+            if (!std.mem.endsWith(u8, head_buf[0..head_len], "\r\n\r\n")) return;
+            const head = head_buf[0..head_len];
+            var content_len: usize = 0;
+            var lines = std.mem.splitSequence(u8, head, "\r\n");
+            while (lines.next()) |line| {
+                const prefix = "content-length:";
+                if (line.len >= prefix.len and std.ascii.eqlIgnoreCase(line[0..prefix.len], prefix)) {
+                    content_len = std.fmt.parseUnsigned(usize, std.mem.trim(u8, line[prefix.len..], " \t"), 10) catch 0;
+                }
+            }
+            if (content_len > 0) reader.interface.discardAll(content_len) catch return;
+            _ = self.request_count.fetchAdd(1, .seq_cst);
+            served_on_conn += 1;
+
+            var reply_buf: [512]u8 = undefined;
+            const reply = std.fmt.bufPrint(
+                &reply_buf,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: keep-alive\r\n\r\n{s}",
+                .{ self.body.len, self.body },
+            ) catch return;
+            client_mod.writeLoopbackGatewayBytes(sio, conn, reply) catch return;
+            // Optionally close the socket right after sending a keep-alive reply
+            // to simulate a server-side idle drop before the next turn.
+            if (self.close_after_first_on_conn != 0 and conn_index == self.close_after_first_on_conn and served_on_conn == 1) {
+                return;
+            }
+        }
+    }
+
+    fn port(self: *const KeepAlivePoolServer) u16 {
+        return self.server.socket.address.getPort();
+    }
+
+    fn deinit(self: *KeepAlivePoolServer) void {
+        const sio = self.io_backend.io();
+        self.stop.store(true, .seq_cst);
+        if (self.server.socket.address.connect(sio, .{ .mode = .stream })) |wake| wake.close(sio) else |_| {}
+        if (self.thread) |thread| thread.join();
+        for (self.worker_threads[0..self.worker_count]) |maybe_thread| {
+            if (maybe_thread) |thread| thread.join();
+        }
+        self.server.deinit(sio);
+    }
+};
+
+test "configured_http.post reuses a single pooled TCP connection across sequential keep-alive turns" {
+    try test_tier.requireSlow();
+    const alloc = std.testing.allocator;
+    resetSharedTransport();
+
+    var server: KeepAlivePoolServer = undefined;
+    try server.start("data: reused\n\n", 0);
+    defer server.deinit();
+    defer resetSharedTransport();
+
+    var i: usize = 0;
+    while (i < 3) : (i += 1) {
+        var probe: IdleProbe = .{};
+        var result = try probe.post(alloc, server.port(), .agent, 5_000);
+        defer result.deinit(alloc);
+        try std.testing.expectEqualStrings("data: reused\n\n", result.completed.completion.content.?);
+    }
+
+    try std.testing.expectEqual(@as(usize, 3), server.request_count.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 1), server.accept_count.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 1), shared_transport.idleCount());
+
+    resetSharedTransport();
+    try std.testing.expectEqual(@as(usize, 0), shared_transport.idleCount());
+}
+
+test "configured_http.post handles concurrent requests on the shared pool safely" {
+    try test_tier.requireSlow();
+    resetSharedTransport();
+
+    var server: KeepAlivePoolServer = undefined;
+    try server.start("data: parallel\n\n", 0);
+    defer server.deinit();
+    defer resetSharedTransport();
+
+    const Worker = struct {
+        port: u16,
+        failed: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            var turn: usize = 0;
+            while (turn < 2) : (turn += 1) {
+                var probe: IdleProbe = .{};
+                var result = probe.post(std.testing.allocator, self.port, .agent, 5_000) catch {
+                    self.failed.store(true, .seq_cst);
+                    return;
+                };
+                defer result.deinit(std.testing.allocator);
+                const content = result.completed.completion.content orelse {
+                    self.failed.store(true, .seq_cst);
+                    return;
+                };
+                if (!std.mem.eql(u8, content, "data: parallel\n\n")) {
+                    self.failed.store(true, .seq_cst);
+                    return;
+                }
+            }
+        }
+    };
+
+    var workers: [6]Worker = undefined;
+    var threads: [6]std.Thread = undefined;
+    for (0..workers.len) |idx| {
+        workers[idx] = .{ .port = server.port() };
+        threads[idx] = try std.Thread.spawn(.{}, Worker.run, .{&workers[idx]});
+    }
+    for (threads) |thread| thread.join();
+    for (&workers) |*worker| try std.testing.expect(!worker.failed.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 12), server.request_count.load(.seq_cst));
+
+    resetSharedTransport();
+    try std.testing.expectEqual(@as(usize, 0), shared_transport.idleCount());
+}
+
+const ProxyHopServer = struct {
+    io_backend: std.Io.Threaded = .init_single_threaded,
+    server: std.Io.net.Server = undefined,
+    body: []const u8 = "",
+    accept_count: std.atomic.Value(usize) = .init(0),
+    request_count: std.atomic.Value(usize) = .init(0),
+    stop: std.atomic.Value(bool) = .init(false),
+    thread: ?std.Thread = null,
+
+    fn start(self: *ProxyHopServer, body: []const u8) !void {
+        self.* = .{ .body = body };
+        const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        self.server = try address.listen(self.io_backend.io(), .{ .reuse_address = true });
+        self.thread = try std.Thread.spawn(.{}, run, .{self});
+    }
+
+    fn run(self: *ProxyHopServer) void {
+        const sio = self.io_backend.io();
+        while (!self.stop.load(.seq_cst)) {
+            const conn = self.server.accept(sio) catch return;
+            defer conn.close(sio);
+            if (self.stop.load(.seq_cst)) return;
+            _ = self.accept_count.fetchAdd(1, .seq_cst);
+
+            var rbuf: [4096]u8 = undefined;
+            var reader = conn.reader(sio, &rbuf);
+            // Consume CONNECT head and establish the tunnel.
+            var tail: [4]u8 = .{ 0, 0, 0, 0 };
+            while (!std.mem.eql(u8, &tail, "\r\n\r\n")) {
+                std.mem.copyForwards(u8, tail[0..3], tail[1..4]);
+                tail[3] = reader.interface.takeByte() catch return;
+            }
+            client_mod.writeLoopbackGatewayBytes(sio, conn, "HTTP/1.1 200 Connection Established\r\n\r\n") catch return;
+
+            // Serve keep-alive HTTP/1.1 POST requests over the established tunnel.
+            while (!self.stop.load(.seq_cst)) {
+                var head_buf: [4096]u8 = undefined;
+                var head_len: usize = 0;
+                while (head_len < head_buf.len) {
+                    head_buf[head_len] = reader.interface.takeByte() catch break;
+                    head_len += 1;
+                    if (std.mem.endsWith(u8, head_buf[0..head_len], "\r\n\r\n")) break;
+                }
+                if (!std.mem.endsWith(u8, head_buf[0..head_len], "\r\n\r\n")) break;
+                var content_len: usize = 0;
+                var lines = std.mem.splitSequence(u8, head_buf[0..head_len], "\r\n");
+                while (lines.next()) |line| {
+                    const prefix = "content-length:";
+                    if (line.len >= prefix.len and std.ascii.eqlIgnoreCase(line[0..prefix.len], prefix)) {
+                        content_len = std.fmt.parseUnsigned(usize, std.mem.trim(u8, line[prefix.len..], " \t"), 10) catch 0;
+                    }
+                }
+                if (content_len > 0) reader.interface.discardAll(content_len) catch break;
+                _ = self.request_count.fetchAdd(1, .seq_cst);
+                var reply_buf: [512]u8 = undefined;
+                const reply = std.fmt.bufPrint(
+                    &reply_buf,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: keep-alive\r\n\r\n{s}",
+                    .{ self.body.len, self.body },
+                ) catch break;
+                client_mod.writeLoopbackGatewayBytes(sio, conn, reply) catch break;
+            }
+        }
+    }
+
+    fn port(self: *const ProxyHopServer) u16 {
+        return self.server.socket.address.getPort();
+    }
+
+    fn deinit(self: *ProxyHopServer) void {
+        const sio = self.io_backend.io();
+        self.stop.store(true, .seq_cst);
+        if (self.server.socket.address.connect(sio, .{ .mode = .stream })) |wake| wake.close(sio) else |_| {}
+        if (self.thread) |thread| thread.join();
+        self.server.deinit(sio);
+    }
+};
+
+test "configured_http.post isolates pooled connections across proxy environments" {
+    try test_tier.requireSlow();
+    const alloc = std.testing.allocator;
+    resetSharedTransport();
+
+    const previous_getenv = http_proxy.getenv;
+    http_proxy.getenv = io.getenv;
+    defer http_proxy.getenv = previous_getenv;
+
+    var proxy_a: ProxyHopServer = undefined;
+    try proxy_a.start("proxy-a");
+    defer proxy_a.deinit();
+
+    var proxy_b: ProxyHopServer = undefined;
+    try proxy_b.start("proxy-b");
+    defer proxy_b.deinit();
+    defer resetSharedTransport();
+
+    var env_a = std.process.Environ.Map.init(alloc);
+    defer env_a.deinit();
+    var proxy_a_url_buf: [64]u8 = undefined;
+    try env_a.put("http_proxy", try std.fmt.bufPrint(&proxy_a_url_buf, "http://127.0.0.1:{d}", .{proxy_a.port()}));
+
+    var env_b = std.process.Environ.Map.init(alloc);
+    defer env_b.deinit();
+    var proxy_b_url_buf: [64]u8 = undefined;
+    try env_b.put("http_proxy", try std.fmt.bufPrint(&proxy_b_url_buf, "http://127.0.0.1:{d}", .{proxy_b.port()}));
+
+    // Both sessions target the exact same origin host and port.
+    const origin_port: u16 = 18080;
+    {
+        var scope_a = io.bindEnvironment(&env_a);
+        defer scope_a.deinit();
+        var probe: IdleProbe = .{};
+        var r1 = try probe.post(alloc, origin_port, .agent, 5_000);
+        defer r1.deinit(alloc);
+        try std.testing.expectEqualStrings("proxy-a", r1.completed.completion.content.?);
+    }
+    {
+        var scope_b = io.bindEnvironment(&env_b);
+        defer scope_b.deinit();
+        var probe: IdleProbe = .{};
+        var r2 = try probe.post(alloc, origin_port, .agent, 5_000);
+        defer r2.deinit(alloc);
+        try std.testing.expectEqualStrings("proxy-b", r2.completed.completion.content.?);
+    }
+    {
+        var scope_a = io.bindEnvironment(&env_a);
+        defer scope_a.deinit();
+        var probe: IdleProbe = .{};
+        var r3 = try probe.post(alloc, origin_port, .agent, 5_000);
+        defer r3.deinit(alloc);
+        try std.testing.expectEqualStrings("proxy-a", r3.completed.completion.content.?);
+    }
+
+    try std.testing.expectEqual(@as(usize, 1), proxy_a.accept_count.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 2), proxy_a.request_count.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 1), proxy_b.accept_count.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 1), proxy_b.request_count.load(.seq_cst));
+}
+
+test "cancelled and stalled keep-alive streams close sockets instead of pooling them" {
+    try test_tier.requireSlow();
+    const alloc = std.testing.allocator;
+    resetSharedTransport();
+    defer resetSharedTransport();
+
+    const keep_alive_head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n";
+
+    // Idle stall on a keep-alive response must close and destroy the socket.
+    {
+        var server: SilentStreamServer = undefined;
+        try server.start(keep_alive_head, 0, "");
+        defer server.deinit();
+        var probe: IdleProbe = .{};
+        try std.testing.expectError(error.StreamStalled, probe.post(alloc, server.server.socket.address.getPort(), .agent, 80));
+        try std.testing.expectEqual(@as(usize, 0), shared_transport.idleCount());
+    }
+
+    // Cancellation on a keep-alive response must close and destroy the socket.
+    {
+        var server: SilentStreamServer = undefined;
+        try server.start(keep_alive_head, 0, "");
+        defer server.deinit();
+        var probe: IdleProbe = .{};
+        const Canceller = struct {
+            fn run(state: *IdleProbe) void {
+                state.body_started.waitUncancelable(io.getIo());
+                state.cancel.store(true, .seq_cst);
+            }
+        };
+        const canceller = try std.Thread.spawn(.{}, Canceller.run, .{&probe});
+        defer {
+            probe.body_started.set(io.getIo());
+            canceller.join();
+        }
+        try std.testing.expectError(error.Cancelled, probe.post(alloc, server.server.socket.address.getPort(), .agent, 10_000));
+        try std.testing.expectEqual(@as(usize, 0), shared_transport.idleCount());
+    }
+}
+
+test "configured_http.post recovers transparently from a server-closed stale keep-alive socket" {
+    try test_tier.requireSlow();
+    const alloc = std.testing.allocator;
+    resetSharedTransport();
+
+    // Server closes connection #1 immediately after replying with Connection: keep-alive.
+    var server: KeepAlivePoolServer = undefined;
+    try server.start("data: fresh\n\n", 1);
+    defer server.deinit();
+    defer resetSharedTransport();
+
+    {
+        var probe: IdleProbe = .{};
+        var first = try probe.post(alloc, server.port(), .agent, 5_000);
+        defer first.deinit(alloc);
+        try std.testing.expectEqualStrings("data: fresh\n\n", first.completed.completion.content.?);
+    }
+    try std.testing.expectEqual(@as(usize, 1), server.accept_count.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 1), shared_transport.idleCount());
+
+    // Wait deterministically until the server has closed connection #1.
+    server.first_conn_closed.waitUncancelable(io.getIo());
+
+    {
+        var probe: IdleProbe = .{};
+        var second = try probe.post(alloc, server.port(), .agent, 5_000);
+        defer second.deinit(alloc);
+        try std.testing.expectEqualStrings("data: fresh\n\n", second.completed.completion.content.?);
+        try std.testing.expect(probe.evidence.network_failure == null);
+    }
+    try std.testing.expectEqual(@as(usize, 2), server.accept_count.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 2), server.request_count.load(.seq_cst));
 }

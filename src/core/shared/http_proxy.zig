@@ -46,7 +46,7 @@ pub const Environment = struct {
     no_lower: ?[]const u8 = null,
     no_upper: ?[]const u8 = null,
 
-    fn selected(self: Environment, tls: bool, host: []const u8, port: u16) ?[]const u8 {
+    pub fn selected(self: Environment, tls: bool, host: []const u8, port: u16) ?[]const u8 {
         if (bypassed(self.no_lower orelse self.no_upper orelse "", host, port)) return null;
         const value = if (tls) self.https_lower orelse self.https_upper else self.http_lower orelse self.http_upper;
         const proxy = value orelse return null;
