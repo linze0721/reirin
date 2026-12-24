@@ -323,7 +323,7 @@ pub const ServerState = struct {
             if (self.model_cache) |*cache| cache.deinit();
             self.model_cache = null;
         }
-        if (comptime !host_target.is_wasm) self.workspace_capture.wait();
+        if (comptime !host_target.is_wasm) self.workspace_capture.deinit(self.alloc);
         if (self.managed_executions) |shared| shared.release();
         self.managed_executions = null;
         self.mcp_catalog_baseline.deinit(self.alloc);
