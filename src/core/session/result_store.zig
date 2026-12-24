@@ -435,6 +435,22 @@ pub fn storeDiffContent(
     return handle;
 }
 
+pub fn storeDiffContentManaged(
+    alloc: Allocator,
+    capability: *session_child_store.SessionChildCapability,
+    tool_call_id: []const u8,
+    previous_content: ?[]const u8,
+    after_content: ?[]const u8,
+    max_bytes: usize,
+) ![]u8 {
+    const pack = try encodeDiffContentPack(alloc, previous_content, after_content, max_bytes);
+    defer mem_utils.free(alloc, pack);
+    const handle = try makeDiffContentHandle(alloc, tool_call_id, pack);
+    errdefer mem_utils.free(alloc, handle);
+    try storeLargeResultAtHandleManaged(alloc, capability, handle, pack);
+    return handle;
+}
+
 /// Loads and digest-verifies a pack written by storeDiffContent.
 pub fn loadDiffContentManaged(
     alloc: Allocator,
@@ -515,7 +531,7 @@ fn storeLargeResultAtHandleManaged(
     handle: []const u8,
     text: []const u8,
 ) !void {
-    var entry = try capability.atomicReplace(
+    var entry = try capability.ensureFileWithSize(
         alloc,
         .tool_results,
         handle,
@@ -1738,4 +1754,108 @@ test "stored tool images preserve optional machine scope and clean partial metad
     }.check, .{parsed.value.array.items});
     try parsed.value.array.items[2].object.put(parsed.arena.allocator(), "machine", .{ .integer = 7 });
     try std.testing.expectError(error.InvalidImageArtifact, parseStoredToolImages(alloc, parsed.value.array.items));
+}
+
+test "managed result and diff stores skip duplicate content-addressed writes" {
+    const sync_guard = io_mod.suppressDurableSyncForTest();
+    defer sync_guard.restore();
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDir(io_mod.getIo(), "session", io_mod.private_dir_permissions);
+    var session_dir = try tmp.dir.openDir(io_mod.getIo(), "session", .{
+        .iterate = true,
+        .follow_symlinks = false,
+    });
+    defer session_dir.close(io_mod.getIo());
+    const session_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "session");
+    defer alloc.free(session_path);
+
+    const Counter = struct {
+        file_syncs: usize = 0,
+        dir_syncs: usize = 0,
+
+        fn syncFile(ctx: ?*anyopaque, file: std.Io.File) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.file_syncs += 1;
+            try io_mod.syncFile(file);
+        }
+
+        fn syncDir(ctx: ?*anyopaque, dir: std.Io.Dir) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.dir_syncs += 1;
+            try io_mod.syncVerifiedDir(dir);
+        }
+    };
+
+    var counter = Counter{};
+    var capability = try session_child_store.SessionChildCapability.initForTesting(
+        alloc,
+        session_dir,
+        session_path,
+        .writable,
+        .{
+            .replace_ops = .{
+                .ctx = &counter,
+                .sync_file = Counter.syncFile,
+                .sync_dir = Counter.syncDir,
+            },
+        },
+    );
+    defer capability.deinit();
+
+    const large_output = "repeated-large-output-line\n" ** 1024;
+    var expected_handle: ?[]u8 = null;
+    defer if (expected_handle) |handle| alloc.free(handle);
+    for (0..5) |_| {
+        const handle = try storeLargeResultManaged(
+            alloc,
+            &capability,
+            "call-idempotent-output",
+            "shell",
+            large_output,
+        );
+        if (expected_handle) |existing| {
+            defer alloc.free(handle);
+            try std.testing.expectEqualStrings(existing, handle);
+        } else {
+            expected_handle = handle;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), counter.file_syncs);
+    try std.testing.expectEqual(@as(usize, 1), counter.dir_syncs);
+
+    const previous_snapshot = "before-diff-line\n" ** 512;
+    const after_snapshot = "after-diff-line\n" ** 512;
+    var expected_diff_handle: ?[]u8 = null;
+    defer if (expected_diff_handle) |handle| alloc.free(handle);
+    for (0..5) |_| {
+        const handle = try storeDiffContentManaged(
+            alloc,
+            &capability,
+            "call-idempotent-diff",
+            previous_snapshot,
+            after_snapshot,
+            diff_content_max_bytes,
+        );
+        if (expected_diff_handle) |existing| {
+            defer alloc.free(handle);
+            try std.testing.expectEqualStrings(existing, handle);
+        } else {
+            expected_diff_handle = handle;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), counter.file_syncs);
+    try std.testing.expectEqual(@as(usize, 2), counter.dir_syncs);
+
+    var restored = try loadDiffContentManaged(
+        alloc,
+        &capability,
+        "call-idempotent-diff",
+        expected_diff_handle.?,
+    );
+    defer restored.deinit(alloc);
+    try std.testing.expectEqualStrings(previous_snapshot, restored.previous_content.?);
+    try std.testing.expectEqualStrings(after_snapshot, restored.after_content.?);
 }
