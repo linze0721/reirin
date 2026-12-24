@@ -14,7 +14,7 @@ use serde_json::Value;
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak, mpsc};
 use std::time::Duration;
 
 /// Maximum pending encoded UTF-8 frame bytes per [`crate::Client`] (64 MiB).
@@ -139,10 +139,20 @@ pub(crate) struct DeliveryState {
     pending_frames: AtomicUsize,
     drain_lock: Mutex<()>,
     drained: Condvar,
+    wake: Option<Mutex<mpsc::Sender<crate::connection::LoopInput>>>,
 }
 
 impl DeliveryState {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new() -> Arc<Self> {
+        Self::new_inner(None)
+    }
+
+    pub(crate) fn with_wake(wake: mpsc::Sender<crate::connection::LoopInput>) -> Arc<Self> {
+        Self::new_inner(Some(Mutex::new(wake)))
+    }
+
+    fn new_inner(wake: Option<Mutex<mpsc::Sender<crate::connection::LoopInput>>>) -> Arc<Self> {
         Arc::new(Self {
             epoch: AtomicU64::new(1),
             closed: AtomicBool::new(false),
@@ -150,7 +160,16 @@ impl DeliveryState {
             pending_frames: AtomicUsize::new(0),
             drain_lock: Mutex::new(()),
             drained: Condvar::new(),
+            wake,
         })
+    }
+
+    fn wake(&self) {
+        if let Some(tx) = &self.wake
+            && let Ok(tx) = tx.lock()
+        {
+            let _ = tx.send(crate::connection::LoopInput::Wake);
+        }
     }
 
     pub(crate) fn epoch(&self) -> u64 {
@@ -198,6 +217,7 @@ impl DeliveryState {
                 failed: AtomicBool::new(false),
                 completed: AtomicBool::new(false),
                 retired: AtomicBool::new(false),
+                wake_on_complete: AtomicBool::new(false),
                 progress: OnceLock::new(),
             }),
         })
@@ -205,12 +225,18 @@ impl DeliveryState {
 
     /// Idempotently cancels only this epoch, never a newer connection.
     pub(crate) fn invalidate(&self, epoch: u64) {
-        let _ = self.epoch.compare_exchange(
-            epoch,
-            epoch.wrapping_add(1),
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
+        if self
+            .epoch
+            .compare_exchange(
+                epoch,
+                epoch.wrapping_add(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            self.wake();
+        }
     }
 
     /// Client shutdown also prevents the worker from reserving a newer epoch.
@@ -281,6 +307,7 @@ impl FrameLease {
     /// Tracks all logical transport/consumer owners, not cursor metadata owners.
     /// Creating or polling this weak marker does not allocate or hold frame bytes.
     pub(crate) fn completion(&self) -> FrameCompletion {
+        self.frame.wake_on_complete.store(true, Ordering::Release);
         FrameCompletion(Arc::downgrade(&self.frame))
     }
 
@@ -334,6 +361,9 @@ impl Drop for FrameLease {
     fn drop(&mut self) {
         if self.frame.owners.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.frame.finish();
+            if self.frame.wake_on_complete.load(Ordering::Acquire) {
+                self.frame.state.wake();
+            }
         }
     }
 }
@@ -349,6 +379,7 @@ struct Frame {
     failed: AtomicBool,
     completed: AtomicBool,
     retired: AtomicBool,
+    wake_on_complete: AtomicBool,
     progress: OnceLock<RegisteredProgress>,
 }
 
