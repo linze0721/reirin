@@ -63,7 +63,7 @@
     import { createReirinTerminal, supportsJspi, xtermAdapter } from "./browser.js";
 
     const terminal = new Terminal({
-      cursorBlink: true,
+      cursorBlink: false,
       cursorStyle: "bar",
       cursorWidth: 1,
       fontFamily: '"Geist Mono", monospace',
@@ -79,7 +79,8 @@
         foreground: "#f2f2f2",
         cursor: "#f2f2f2",
         cursorAccent: "#111111",
-        selectionBackground: "#333333",
+        selectionBackground: "#666666",
+        selectionForeground: "#f2f2f2",
       },
     });
     await document.fonts.load('14px "Geist Mono"');
