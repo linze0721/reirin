@@ -70,6 +70,9 @@ fn writeTranscriptBytesInternal(
     if (record) {
         try self.assertCanMutateTranscript();
         self.transcript_cache_origin_untrimmed = false;
+        if (comptime @hasField(@TypeOf(self.*), "transcript_render_index")) {
+            self.transcript_render_index.invalidate();
+        }
         _ = try transcript_store.appendCappedWithinCapacity(
             &self.transcript,
             alloc,

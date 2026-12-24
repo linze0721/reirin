@@ -590,6 +590,40 @@ fn applyPreparedCommandOutputMutationAt(
     };
 }
 
+pub fn applyPreparedCommandOutputMutationInPlace(
+    shell: anytype,
+    alloc: Allocator,
+    metrics: *Metrics,
+    styles: Styles,
+    lifecycle_id: ?types.ToolLifecycleId,
+    stream: command_output_content.Stream,
+    text: []const u8,
+    record: bool,
+    mutation: *PreparedCommandOutputMutation,
+) !?u32 {
+    return switch (mutation.*) {
+        .decode => applyDecodedCommandOutputMutationInternal(
+            shell,
+            alloc,
+            metrics,
+            styles,
+            lifecycle_id,
+            stream,
+            text,
+            record,
+            null,
+            false,
+        ),
+        .canonical_batch => |*batch| applyCanonicalCommandOutputBatch(
+            shell,
+            alloc,
+            styles,
+            batch,
+            null,
+        ),
+    };
+}
+
 fn applyDecodedCommandOutputMutation(
     shell: anytype,
     alloc: Allocator,
@@ -600,6 +634,32 @@ fn applyDecodedCommandOutputMutation(
     text: []const u8,
     record: bool,
     created_at_ms: ?i64,
+) !?u32 {
+    return applyDecodedCommandOutputMutationInternal(
+        shell,
+        alloc,
+        metrics,
+        styles,
+        lifecycle_id,
+        stream,
+        text,
+        record,
+        created_at_ms,
+        true,
+    );
+}
+
+fn applyDecodedCommandOutputMutationInternal(
+    shell: anytype,
+    alloc: Allocator,
+    metrics: *Metrics,
+    styles: Styles,
+    lifecycle_id: ?types.ToolLifecycleId,
+    stream: command_output_content.Stream,
+    text: []const u8,
+    record: bool,
+    created_at_ms: ?i64,
+    emit_paint_request: bool,
 ) !?u32 {
     setCommandOutputRenderPolicy(shell, styles);
 
@@ -624,12 +684,14 @@ fn applyDecodedCommandOutputMutation(
         .append(text, &sink);
     try sink.flushPending();
     _ = metrics;
-    requestTranscriptPaint(
-        shell,
-        sink.first_entry_id orelse commandBlockDirtyEntryId(
-            shell.command_output_blocks.items[command_block_index],
-        ),
-    );
+    if (emit_paint_request) {
+        requestTranscriptPaint(
+            shell,
+            sink.first_entry_id orelse commandBlockDirtyEntryId(
+                shell.command_output_blocks.items[command_block_index],
+            ),
+        );
+    }
     return sink.first_entry_id;
 }
 
@@ -646,9 +708,17 @@ fn applyCanonicalCommandOutputBatch(
     try shell.command_output_blocks.items[batch.block_index]
         .live_entry_ids.ensureUnusedCapacity(alloc, retained_count);
     try shell.entries.ensureUnusedCapacity(alloc, retained_count);
+    const track_render_index = comptime @hasField(@TypeOf(shell.*), "transcript_render_index");
+    if (track_render_index and shell.transcript_render_index.valid) {
+        try shell.transcript_render_index.slots.ensureUnusedCapacity(alloc, retained_count);
+    }
 
     setCommandOutputRenderPolicy(shell, styles);
     var block = &shell.command_output_blocks.items[batch.block_index];
+    const block_first_index = if (track_render_index and shell.transcript_render_index.valid)
+        earliestCommandOutputEntryIndex(shell, batch.block_index) orelse shell.entries.items.len
+    else
+        0;
     var first_entry_id: ?u32 = null;
     const first_record_ordinal = block.total_lines;
     for (batch.records.items, 0..) |prepared_record, record_index| {
@@ -661,6 +731,17 @@ fn applyCanonicalCommandOutputBatch(
             .bytes = prepared_record.placeholder,
             .class = .command_output,
         } });
+        if (track_render_index and shell.transcript_render_index.valid) {
+            const tail_slot = if (shell.transcript_render_index.slots.items.len > 0)
+                shell.transcript_render_index.slots.items[shell.transcript_render_index.slots.items.len - 1]
+            else
+                transcript_blocks.EntryRenderCacheSlot{};
+            shell.transcript_render_index.slots.appendAssumeCapacity(.{
+                .byte_start = tail_slot.byte_end,
+                .byte_end = tail_slot.byte_end,
+                .sequence_after = tail_slot.sequence_after,
+            });
+        }
         block.lines.appendAssumeCapacity(.{
             .stream = batch.stream,
             .text = prepared_record.text,
@@ -675,6 +756,13 @@ fn applyCanonicalCommandOutputBatch(
     batch.records.clearRetainingCapacity();
 
     block.total_lines +|= retained_count;
+    if (track_render_index and shell.transcript_render_index.valid) {
+        if (shell.transcript_render_index.dirty_from_index) |existing| {
+            shell.transcript_render_index.dirty_from_index = @min(existing, block_first_index);
+        } else {
+            shell.transcript_render_index.dirty_from_index = block_first_index;
+        }
+    }
     requestTranscriptPaint(
         shell,
         first_entry_id orelse commandBlockDirtyEntryId(block.*),
@@ -933,6 +1021,17 @@ fn finishCommandOutputBlock(
     record: bool,
     created_at_ms: ?i64,
 ) !void {
+    return finishCommandOutputBlockTracking(shell, alloc, block_index, record, created_at_ms, null);
+}
+
+fn finishCommandOutputBlockTracking(
+    shell: anytype,
+    alloc: Allocator,
+    block_index: usize,
+    record: bool,
+    created_at_ms: ?i64,
+    removed_entries: ?*std.ArrayList(RemovedEntryRecord),
+) !void {
     const Shell = @TypeOf(shell.*);
     inline for ([_]command_output_content.Stream{ .stdout, .stderr }) |stream| {
         var sink = CommandOutputRecordSink(Shell){
@@ -953,22 +1052,24 @@ fn finishCommandOutputBlock(
             .finish(&sink);
         try sink.flushPending();
         const stream_index = streamIndex(stream);
-        try discardEmptyProvisionalRecord(
+        try discardEmptyProvisionalRecordTracking(
             shell,
             alloc,
             block_index,
             stream_index,
+            removed_entries,
         );
         var block = &shell.command_output_blocks.items[block_index];
         block.open_line_indices[stream_index] = null;
     }
 }
 
-fn discardEmptyProvisionalRecord(
+fn discardEmptyProvisionalRecordTracking(
     shell: anytype,
     alloc: Allocator,
     block_index: usize,
     stream_index: usize,
+    removed_entries: ?*std.ArrayList(RemovedEntryRecord),
 ) !void {
     var block = &shell.command_output_blocks.items[block_index];
     const line_index = block.open_line_indices[stream_index] orelse return;
@@ -976,8 +1077,18 @@ fn discardEmptyProvisionalRecord(
     if (line.visible or line.terminated or line.text.len > 0) return;
 
     if (line.entry_id) |entry_id| {
-        const ids = [_]u32{entry_id};
-        removeRawEntriesByIds(shell, alloc, &ids);
+        if (removed_entries) |removed_list| {
+            if (rawEntryIndex(shell, entry_id)) |entry_index| {
+                try removed_list.ensureUnusedCapacity(alloc, 1);
+                const removed = shell.entries.orderedRemove(entry_index);
+                removed_list.appendAssumeCapacity(.{ .index = entry_index, .entry = removed });
+                shell.replaceable_last_line = false;
+                shell.replaceable_start = 0;
+            }
+        } else {
+            const ids = [_]u32{entry_id};
+            removeRawEntriesByIds(shell, alloc, &ids);
+        }
         removeEntryId(&block.live_entry_ids, entry_id);
         removeEntryId(&block.source_entry_ids, entry_id);
     }
@@ -1030,7 +1141,7 @@ fn ensureOpenCommandOutputBlock(
     return index;
 }
 
-fn commandOutputBlockIndexForLifecycle(
+pub fn commandOutputBlockIndexForLifecycle(
     shell: anytype,
     lifecycle_id: ?types.ToolLifecycleId,
 ) ?usize {
@@ -2035,6 +2146,176 @@ pub fn syncCommandOutputBlockEntries(shell: anytype, alloc: Allocator) !bool {
         }
     }
     return changed;
+}
+
+pub const ReplacedRawEntryBytes = struct {
+    index: usize,
+    old_bytes: []const u8,
+    old_class: transcript_blocks.RawEntryClass,
+    bytes_replaced: bool,
+};
+
+pub const RemovedEntryRecord = struct {
+    index: usize,
+    entry: transcript_blocks.TranscriptEntry,
+};
+
+pub const InPlaceFlushResult = struct {
+    block_index: ?usize = null,
+    earliest_dirty_index: ?usize = null,
+    removed_any_entry: bool = false,
+};
+
+pub fn earliestCommandOutputEntryIndex(shell: anytype, block_index: usize) ?usize {
+    if (block_index >= shell.command_output_blocks.items.len) return null;
+    const block = shell.command_output_blocks.items[block_index];
+    var earliest: ?usize = null;
+    if (block.entry_id) |id| {
+        if (rawEntryIndex(shell, id)) |idx| earliest = idx;
+    }
+    if (block.source_entry_ids.items.len > 0) {
+        if (rawEntryIndex(shell, block.source_entry_ids.items[0])) |idx| {
+            earliest = if (earliest) |e| @min(e, idx) else idx;
+        }
+    }
+    if (block.live_entry_ids.items.len > 0) {
+        if (rawEntryIndex(shell, block.live_entry_ids.items[0])) |idx| {
+            earliest = if (earliest) |e| @min(e, idx) else idx;
+        }
+    }
+    return earliest;
+}
+
+pub fn syncSingleCommandOutputBlockEntriesTracking(
+    shell: anytype,
+    alloc: Allocator,
+    block_index: usize,
+    replaced: *std.ArrayList(ReplacedRawEntryBytes),
+) !?usize {
+    if (block_index >= shell.command_output_blocks.items.len) return null;
+    const cols: u16 = if (shell.layout.cols > 0) shell.layout.cols else 80;
+    const block = shell.command_output_blocks.items[block_index];
+    var projection = try renderCompactCommandOutputWithProcessPresentation(
+        alloc,
+        block,
+        shell.command_output_render,
+        cols,
+        processPresentationForBlock(shell, block),
+    );
+    defer projection.deinit(alloc);
+    var earliest_index: ?usize = null;
+    for (projection.entries.items) |entry| {
+        const desired = projection.bytesForEntry(entry.entry_id) orelse "";
+        const entry_index = rawEntryIndex(shell, entry.entry_id) orelse continue;
+        earliest_index = if (earliest_index) |e| @min(e, entry_index) else entry_index;
+        var raw = &shell.entries.items[entry_index].raw_bytes;
+        const class_changed = raw.class != .command_output;
+        const bytes_changed = !std.mem.eql(u8, raw.bytes, desired);
+        if (!class_changed and !bytes_changed) continue;
+        try replaced.ensureUnusedCapacity(alloc, 1);
+        const replacement = if (bytes_changed) try mem_utils.dupe(alloc, desired) else raw.bytes;
+        replaced.appendAssumeCapacity(.{
+            .index = entry_index,
+            .old_bytes = raw.bytes,
+            .old_class = raw.class,
+            .bytes_replaced = bytes_changed,
+        });
+        raw.class = .command_output;
+        raw.bytes = replacement;
+    }
+    return earliest_index;
+}
+
+pub fn flushCommandOutputSummaryInPlace(
+    shell: anytype,
+    alloc: Allocator,
+    styles: Styles,
+    lifecycle_id: ?types.ToolLifecycleId,
+    replaced: *std.ArrayList(ReplacedRawEntryBytes),
+    removed: *std.ArrayList(RemovedEntryRecord),
+) !InPlaceFlushResult {
+    setCommandOutputRenderPolicy(shell, styles);
+    const block_index = commandOutputBlockIndexForLifecycle(
+        shell,
+        lifecycle_id,
+    ) orelse return .{};
+    const was_displayed = shell.command_output_display.open_command_block == block_index;
+    const removed_before = removed.items.len;
+    try finishCommandOutputBlockTracking(
+        shell,
+        alloc,
+        block_index,
+        true,
+        null,
+        removed,
+    );
+    if (was_displayed) {
+        shell.command_output_display.open_command_block = null;
+    }
+    try sealCommandOutputBlock(shell, alloc, block_index);
+    var earliest_dirty = try syncSingleCommandOutputBlockEntriesTracking(
+        shell,
+        alloc,
+        block_index,
+        replaced,
+    );
+    if (earliest_dirty == null) {
+        earliest_dirty = earliestCommandOutputEntryIndex(shell, block_index);
+    }
+    for (removed.items[removed_before..]) |rec| {
+        earliest_dirty = if (earliest_dirty) |e| @min(e, rec.index) else rec.index;
+    }
+    shell.command_output_blocks.items[block_index].compressSealedLines(alloc);
+    if (was_displayed) shell.command_output_display = .{};
+    return .{
+        .block_index = block_index,
+        .earliest_dirty_index = earliest_dirty,
+        .removed_any_entry = removed.items.len > removed_before,
+    };
+}
+
+pub const SingleBlockCompactOverrides = struct {
+    entry_actions: []transcript_blocks.EntryRenderAction = &.{},
+
+    pub fn deinit(self: *SingleBlockCompactOverrides, alloc: Allocator) void {
+        if (self.entry_actions.len > 0) mem_utils.free(alloc, self.entry_actions);
+        self.* = undefined;
+    }
+};
+
+/// Builds compact `EntryRenderAction`s for `shell.entries.items[start_entry_index..]`
+/// when that suffix consists solely of entries belonging to `block_index`.
+/// Returns `null` if the suffix contains non-block entries (caller falls back to full compact rebuild).
+pub fn buildSingleBlockCompactOverrides(
+    shell: anytype,
+    alloc: Allocator,
+    block_index: usize,
+    start_entry_index: usize,
+) !?SingleBlockCompactOverrides {
+    if (block_index >= shell.command_output_blocks.items.len) return null;
+    if (start_entry_index > shell.entries.items.len) return null;
+    const suffix = shell.entries.items[start_entry_index..];
+    const block = shell.command_output_blocks.items[block_index];
+    for (suffix) |entry| {
+        switch (entry) {
+            .raw_bytes => |raw| {
+                if (raw.class != .command_output) return null;
+                if (!commandBlockOwnsEntry(block, raw.id)) return null;
+            },
+            else => return null,
+        }
+    }
+    if (suffix.len == 0) {
+        return SingleBlockCompactOverrides{};
+    }
+    // In compact projection mode (`tool_group_projection.buildWithStyle(..., .compact)`),
+    // all `.raw_bytes` entries with `class == .command_output` are hidden and skipped by
+    // `applyCommandOutputOverrides`.
+    const entry_actions = try alloc.alloc(transcript_blocks.EntryRenderAction, suffix.len);
+    @memset(entry_actions, .hide);
+    return .{
+        .entry_actions = entry_actions,
+    };
 }
 
 fn syncSingleCommandOutputBlockEntries(shell: anytype, alloc: Allocator, block_index: usize) !bool {

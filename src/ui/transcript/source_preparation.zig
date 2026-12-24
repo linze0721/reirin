@@ -1079,6 +1079,28 @@ pub fn renderCompactTranscriptBytes(
     );
 }
 
+pub fn renderCompactTranscriptBytesWithSlots(
+    self: anytype,
+    alloc: Allocator,
+    slots_out: []transcript_blocks.EntryRenderCacheSlot,
+) !transcript_blocks.RenderedEntriesSlice {
+    var command_overrides = try buildCommandOutputOverrides(self, alloc);
+    defer command_overrides.deinit(alloc);
+    var projection = try buildCompactTranscriptProjection(self, alloc, &command_overrides, null);
+    defer projection.deinit(alloc);
+    const styles = self.command_output_render.styles;
+    return transcript_blocks.renderEntriesSliceWithSequence(
+        alloc,
+        self.entries.items,
+        .{},
+        0,
+        self.layout.cols,
+        styles,
+        projection.entry_actions.items,
+        slots_out,
+    );
+}
+
 /// Takes ownership of a bounded full-transcript visual window and prepares it
 /// for the ordinary transcript surface painter. Ctrl-O uses this only after
 /// the full document source has selected its current visual window.
