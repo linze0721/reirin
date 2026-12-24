@@ -153,6 +153,38 @@ async function runCase(name, query, verify) {
     await command("Page.navigate", { url: `http://127.0.0.1:${port}/sdk/index.html?${query}` }, sessionId);
     const result = await waitFor("window.__reirinCoreTest && ['completed', 'failed', 'unsupported'].includes(window.__reirinCoreTest.state) && window.__reirinCoreTest", sessionId);
     if (exceptions.length) throw new Error(exceptions.join("; "));
+    const a11yEval = await command("Runtime.evaluate", {
+      expression: `(() => {
+        const form = document.querySelector("form");
+        const prompt = document.querySelector('input[name="prompt"]');
+        const status = document.querySelector("#status");
+        const timeline = document.querySelector("#timeline");
+        const labels = prompt ? Array.from(prompt.labels || []) : [];
+        return {
+          bodyState: document.body.dataset.state || null,
+          formAriaLabel: form?.getAttribute("aria-label") || null,
+          promptId: prompt?.id || null,
+          promptLabelCount: labels.length,
+          promptLabelFor: labels[0]?.getAttribute("for") || null,
+          promptLabelText: labels[0]?.textContent?.trim() || null,
+          statusRole: status?.getAttribute("role") || null,
+          statusAriaAtomic: status?.getAttribute("aria-atomic") || null,
+          timelineHasAriaLive: timeline ? timeline.hasAttribute("aria-live") : null,
+        };
+      })()`,
+      returnByValue: true,
+    }, sessionId);
+    if (a11yEval.exceptionDetails) throw new Error(a11yEval.exceptionDetails.text);
+    const a11y = a11yEval.result.value;
+    expect(a11y.bodyState === result.state, `unexpected body dataset state ${a11y.bodyState} (expected ${result.state})`);
+    expect(a11y.formAriaLabel === "Prompt composer", `unexpected form aria-label ${JSON.stringify(a11y.formAriaLabel)}`);
+    expect(a11y.promptId === "prompt", `unexpected prompt input id ${JSON.stringify(a11y.promptId)}`);
+    expect(a11y.promptLabelCount === 1, `expected 1 label for prompt input, got ${a11y.promptLabelCount}`);
+    expect(a11y.promptLabelFor === "prompt", `unexpected prompt label for attribute ${JSON.stringify(a11y.promptLabelFor)}`);
+    expect(a11y.promptLabelText === "Prompt", `unexpected prompt label text ${JSON.stringify(a11y.promptLabelText)}`);
+    expect(a11y.statusRole === "status", `unexpected #status role ${JSON.stringify(a11y.statusRole)}`);
+    expect(a11y.statusAriaAtomic === "true", `unexpected #status aria-atomic ${JSON.stringify(a11y.statusAriaAtomic)}`);
+    expect(a11y.timelineHasAriaLive === false, "#timeline must not set aria-live");
     verify(result);
     console.log(`browser core ${name} passed`);
   } finally {
