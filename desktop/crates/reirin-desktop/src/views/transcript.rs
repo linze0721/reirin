@@ -2776,4 +2776,188 @@ mod tests {
         let rolled = cached_output_paths(&block).expect("expected invalidated paths");
         assert!(!Arc::ptr_eq(&updated, &rolled));
     }
+
+    #[test]
+    fn transcript_render_memoizes_fences_and_spans_across_frames_streaming_and_themes() {
+        highlight::reset_caches_for_test();
+        let light = theme::kit(false, theme::Motion::Off);
+        let dark = theme::kit(true, theme::Motion::Off);
+
+        let block0_text = "First turn:\r\n\r\n```zig\r\nconst a: u32 = 1;\r\n```\r\n\r\n```rust\nfn one() -> usize { 1 }\n```\n";
+        let block1_text = "Second turn:\n\n```zig\nconst b: u32 = 2;\n```\n\n```rust\nfn two() -> usize { 2 }\n```\n";
+        let block2_text = "Third turn:\n\n```zig\nconst c: u32 = 3;\n```\n\n```rust\nfn three() -> usize { 3 }\n```\n";
+        let stream_initial = "Active turn:\n\n```zig\nconst s0: u32 = 0;\n";
+
+        let mut state = State::default();
+        state.demo = true;
+        state.active = Some("memo".into());
+        state.sessions.entry("memo".into()).or_default().snapshot = Some(json!({
+            "blocks": [
+                {"block_id": "b0", "kind": "assistant", "text": block0_text, "streaming": false},
+                {"block_id": "b1", "kind": "assistant", "text": block1_text, "streaming": false},
+                {"block_id": "b2", "kind": "assistant", "text": block2_text, "streaming": false},
+                {"block_id": "active", "kind": "assistant", "text": stream_initial, "streaming": true},
+            ]
+        }));
+
+        // Frame 1 (cold): 4 blocks with fences, 7 fenced code snippets total.
+        let _ = render(&state, light);
+        assert_eq!(highlight::fence_compute_count(), 4);
+        assert_eq!(highlight::spans_compute_count(), 7);
+
+        // Frame 2 (unchanged): 0 new fence scans and 0 new syntax highlighting runs.
+        let _ = render(&state, light);
+        assert_eq!(highlight::fence_compute_count(), 4);
+        assert_eq!(highlight::spans_compute_count(), 7);
+
+        // Frame 3 (streaming delta on active block only): only the active block recomputes.
+        state
+            .sessions
+            .get_mut("memo")
+            .unwrap()
+            .snapshot
+            .as_mut()
+            .unwrap()["blocks"][3]["text"] =
+            json!("Active turn:\n\n```zig\nconst s0: u32 = 0;\nconst s1: u32 = 1;\n");
+        let _ = render(&state, light);
+        assert_eq!(highlight::fence_compute_count(), 5);
+        assert_eq!(highlight::spans_compute_count(), 8);
+
+        // Frame 4 (toggle light -> dark): fences remain cached, spans recompute for dark palette.
+        let _ = render(&state, dark);
+        assert_eq!(highlight::fence_compute_count(), 5);
+        assert_eq!(highlight::spans_compute_count(), 15);
+
+        // Frame 5 (unchanged under dark theme): both caches hit with 0 new computes.
+        let _ = render(&state, dark);
+        assert_eq!(highlight::fence_compute_count(), 5);
+        assert_eq!(highlight::spans_compute_count(), 15);
+
+        // Copy resolution stays byte-exact (including CRLF) and reuses the warm fence cache.
+        let block0 = &state.snapshot()["blocks"][0];
+        let zig_start = block0_text.find("```zig").unwrap();
+        assert_eq!(
+            block_fence_text(block0, "text", zig_start).as_deref(),
+            Some("const a: u32 = 1;\r\n")
+        );
+        assert_eq!(highlight::fence_compute_count(), 5);
+    }
+
+    #[test]
+    #[ignore = "repeatable multi-block transcript render benchmark"]
+    fn bench_transcript_render_multi_block_fixture() {
+        use std::time::Instant;
+
+        let mut blocks = Vec::with_capacity(41);
+        let mut raw_texts = Vec::with_capacity(40);
+        for i in 0..40 {
+            let mut zig_body = String::from("const std = @import(\"std\");\n");
+            for line in 0..36 {
+                zig_body.push_str(&format!(
+                    "pub fn worker_{i}_{line}(val: u64) u64 {{ return val * {mul} + {line}; }}\n",
+                    mul = (line % 7) + 2,
+                ));
+            }
+            let mut rust_body = String::new();
+            for line in 0..24 {
+                rust_body.push_str(&format!(
+                    "pub fn helper_{i}_{line}(xs: &[u64]) -> u64 {{ xs.iter().copied().sum::<u64>() + {line} }}\n"
+                ));
+            }
+            let text = format!(
+                "### Turn {i}\n\nHere is the updated handler and helper for module `{i}`:\n\n\
+                 ```zig\n{zig_body}```\n\n\
+                 And the Rust desktop consumer:\n\n\
+                 ```rust\n{rust_body}```\n"
+            );
+            raw_texts.push(text.clone());
+            blocks.push(json!({
+                "block_id": format!("hist-{i}"),
+                "kind": "assistant",
+                "text": text,
+                "streaming": false,
+            }));
+        }
+        blocks.push(json!({
+            "block_id": "active-stream",
+            "kind": "assistant",
+            "text": "Streaming response:\n\n```zig\nconst x: u32 = 0;\n",
+            "streaming": true,
+        }));
+
+        let mut state = State::default();
+        state.demo = true;
+        state.active = Some("bench".into());
+        state.sessions.entry("bench".into()).or_default().snapshot =
+            Some(json!({ "blocks": blocks }));
+        let kit = theme::kit(false, theme::Motion::Off);
+
+        // Direct fence + span highlighting pass across 40 historical blocks (uncached vs cached).
+        let frames = 60;
+        let hl_uncached_start = Instant::now();
+        for _ in 0..frames {
+            highlight::reset_caches_for_test();
+            for text in &raw_texts {
+                for fence in highlight::standalone_fences(text) {
+                    let code = fence.body.trim_end_matches(['\n', '\r']);
+                    let lang = (!fence.language.is_empty()).then_some(fence.language);
+                    let _ = std::hint::black_box(highlight::spans(lang, code, kit));
+                }
+            }
+        }
+        let hl_uncached_ms = hl_uncached_start.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+
+        let hl_cached_start = Instant::now();
+        for _ in 0..frames {
+            for text in &raw_texts {
+                for fence in highlight::standalone_fences(text) {
+                    let code = fence.body.trim_end_matches(['\n', '\r']);
+                    let lang = (!fence.language.is_empty()).then_some(fence.language);
+                    let _ = std::hint::black_box(highlight::spans(lang, code, kit));
+                }
+            }
+        }
+        let hl_cached_ms = hl_cached_start.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+
+        // Warm up rune-kit's internal parse_cached, then measure full transcript::render
+        // without our highlight caches vs with our highlight caches.
+        let _ = render(&state, kit);
+
+        let uncached_render_start = Instant::now();
+        for _ in 0..frames {
+            highlight::reset_caches_for_test();
+            let _ = std::hint::black_box(render(&state, kit));
+        }
+        let uncached_render_ms =
+            uncached_render_start.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+
+        // Steady-state frames (typing/scrolling with unchanged blocks, caches warm).
+        let steady_start = Instant::now();
+        for _ in 0..frames {
+            let _ = std::hint::black_box(render(&state, kit));
+        }
+        let steady_ms = steady_start.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+
+        // Streaming frames (only the active block grows each frame, caches warm).
+        let stream_start = Instant::now();
+        for step in 0..frames {
+            if let Some(snapshot) = state
+                .sessions
+                .get_mut("bench")
+                .and_then(|store| store.snapshot.as_mut())
+                && let Some(arr) = snapshot["blocks"].as_array_mut()
+                && let Some(last) = arr.last_mut()
+            {
+                let mut text = last["text"].as_str().unwrap_or("").to_owned();
+                text.push_str(&format!("const v{step}: u32 = {step};\n"));
+                last["text"] = json!(text);
+            }
+            let _ = std::hint::black_box(render(&state, kit));
+        }
+        let stream_ms = stream_start.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+
+        println!(
+            "BENCH_RESULT hl_uncached_ms={hl_uncached_ms:.3} hl_cached_ms={hl_cached_ms:.3} render_uncached_ms={uncached_render_ms:.3} render_steady_ms={steady_ms:.3} render_stream_ms={stream_ms:.3}"
+        );
+    }
 }
