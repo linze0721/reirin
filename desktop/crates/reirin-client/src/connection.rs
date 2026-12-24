@@ -21,7 +21,14 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 const MAX_LINE: usize = 16 * 1024 * 1024;
+static NEXT_WIRE_EPOCH: AtomicU64 = AtomicU64::new(1);
 type Reply = mpsc::SyncSender<Result<ClientReply>>;
+pub(crate) enum LoopInput {
+    Command(Command),
+    Frame { epoch: u64, frame: Result<Frame> },
+    ReaderClosed { epoch: u64 },
+    Wake,
+}
 pub(crate) enum Command {
     Request {
         id: RequestId,
@@ -75,7 +82,7 @@ impl Pending {
         }
     }
 }
-struct Frame {
+pub(crate) struct Frame {
     value: Value,
     lease: FrameLease,
     materialized: Option<Hydrated>,
@@ -88,8 +95,8 @@ struct HydrationJob {
 }
 struct Wire {
     stream: endpoint::Stream,
-    incoming: mpsc::Receiver<Result<Frame>>,
     epoch: u64,
+    delivery_epoch: u64,
     _reader_thread: std::thread::JoinHandle<()>,
 }
 impl Drop for Wire {
@@ -109,21 +116,38 @@ impl Drop for Wire {
     }
 }
 impl Wire {
-    fn open(stream: endpoint::Stream, state: &Arc<DeliveryState>) -> Result<Self> {
+    fn open(
+        stream: endpoint::Stream,
+        state: &Arc<DeliveryState>,
+        input_tx: mpsc::Sender<LoopInput>,
+    ) -> Result<Self> {
         let reader = stream.try_clone()?;
-        let epoch = state.epoch();
+        let delivery_epoch = state.epoch();
+        let epoch = NEXT_WIRE_EPOCH.fetch_add(1, Ordering::Relaxed);
         let state = state.clone();
+        struct ReaderExitGuard {
+            tx: mpsc::Sender<LoopInput>,
+            epoch: u64,
+        }
+        impl Drop for ReaderExitGuard {
+            fn drop(&mut self) {
+                let _ = self.tx.send(LoopInput::ReaderClosed { epoch: self.epoch });
+            }
+        }
         // Nonblocking sends are byte-bounded by leases, including deliveries queued
         // in the UI. The reader never waits for the consumer or drops a valid prefix.
-        let (tx, incoming) = mpsc::channel();
         let reader_thread = std::thread::Builder::new()
             .name("reirin-socket-reader".into())
             .spawn(move || {
+                let _exit_guard = ReaderExitGuard {
+                    tx: input_tx.clone(),
+                    epoch,
+                };
                 let mut reader = BufReader::new(reader);
-                while state.is_current(epoch) {
+                while state.is_current(delivery_epoch) {
                     let next = match read_line(&mut reader) {
                         Ok((value, bytes)) => {
-                            let Some(lease) = state.reserve(epoch, bytes) else {
+                            let Some(lease) = state.reserve(delivery_epoch, bytes) else {
                                 break;
                             };
                             Ok(Frame {
@@ -135,15 +159,19 @@ impl Wire {
                         Err(error) => Err(error),
                     };
                     let stop = next.is_err();
-                    if tx.send(next).is_err() || stop {
+                    if input_tx
+                        .send(LoopInput::Frame { epoch, frame: next })
+                        .is_err()
+                        || stop
+                    {
                         break;
                     }
                 }
             })?;
         Ok(Self {
             stream,
-            incoming,
             epoch,
+            delivery_epoch,
             _reader_thread: reader_thread,
         })
     }
@@ -157,16 +185,47 @@ impl Wire {
         self.stream.flush()?;
         Ok(())
     }
-    fn rpc(&mut self, method: &str, params: Value) -> Result<Frame> {
+    fn rpc(
+        &mut self,
+        method: &str,
+        params: Value,
+        input_rx: &mpsc::Receiver<LoopInput>,
+        deferred_commands: &mut VecDeque<Command>,
+    ) -> Result<Frame> {
         let mut value = json!({"jsonrpc":"2.0","id":0,"method":method});
         value["params"] = params;
         self.send(&value)?;
         let deadline = Instant::now() + Duration::from_millis(3000);
         loop {
-            let Frame { value, lease, .. } = self
-                .incoming
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .map_err(|_| Error::Timeout)??;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(Error::Timeout);
+            }
+            let Frame { value, lease, .. } = match input_rx.recv_timeout(remaining) {
+                Ok(LoopInput::Frame { epoch, frame }) => {
+                    if epoch != self.epoch {
+                        continue;
+                    }
+                    frame?
+                }
+                Ok(LoopInput::ReaderClosed { epoch }) => {
+                    if epoch != self.epoch {
+                        continue;
+                    }
+                    return Err(Error::Disconnected);
+                }
+                Ok(LoopInput::Command(Command::Stop)) => {
+                    deferred_commands.push_front(Command::Stop);
+                    return Err(Error::Disconnected);
+                }
+                Ok(LoopInput::Command(command)) => {
+                    deferred_commands.push_back(command);
+                    continue;
+                }
+                Ok(LoopInput::Wake) => continue,
+                Err(mpsc::RecvTimeoutError::Timeout) => return Err(Error::Timeout),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(Error::Disconnected),
+            };
             if value.get("id") == Some(&json!(0)) {
                 return Ok(Frame {
                     value: response(value).map_err(Error::Rpc)?,
@@ -235,7 +294,12 @@ fn initialize(options: &ClientOptions) -> Value {
         "_meta":{"reirin":{"reirin_protocol":1,"client_kind":"desktop","locale":options.locale,
             "window_label":options.window_label,"capabilities":["interactions","drafts","blobs","remote","visuals"]}}})
 }
-fn configure_local(wire: &mut Wire, options: &ClientOptions) -> Result<()> {
+fn configure_local(
+    wire: &mut Wire,
+    options: &ClientOptions,
+    input_rx: &mpsc::Receiver<LoopInput>,
+    deferred_commands: &mut VecDeque<Command>,
+) -> Result<()> {
     if options.machine_id.is_some() {
         return Ok(());
     }
@@ -256,25 +320,43 @@ fn configure_local(wire: &mut Wire, options: &ClientOptions) -> Result<()> {
     }
     let mut params = json!({});
     params["environment"] = Value::Object(environment);
-    wire.rpc("_reirin/connection/configure", params)?;
+    wire.rpc(
+        "_reirin/connection/configure",
+        params,
+        input_rx,
+        deferred_commands,
+    )?;
     Ok(())
 }
 fn connect(
     options: &ClientOptions,
     endpoint: &Endpoint,
     state: &Arc<DeliveryState>,
+    input_tx: &mpsc::Sender<LoopInput>,
+    input_rx: &mpsc::Receiver<LoopInput>,
+    deferred_commands: &mut VecDeque<Command>,
 ) -> Result<(Wire, Frame)> {
     let stream = endpoint::ensure(endpoint, options.reirin_path.as_deref(), options.autostart)?;
-    let mut wire = Wire::open(stream, state)?;
-    configure_local(&mut wire, options)?;
-    let mut initialized = wire.rpc("initialize", initialize(options));
+    let mut wire = Wire::open(stream, state, input_tx.clone())?;
+    configure_local(&mut wire, options, input_rx, deferred_commands)?;
+    let mut initialized = wire.rpc(
+        "initialize",
+        initialize(options),
+        input_rx,
+        deferred_commands,
+    );
     if let Err(Error::Rpc(error)) = &initialized {
         let mismatch = error
             .data
             .as_ref()
             .is_some_and(|data| data["code"] == "daemon_version_mismatch" && data["idle"] == true);
         if mismatch && options.autostart {
-            wire.rpc("_reirin/daemon/stop", json!({"force":false}))?;
+            wire.rpc(
+                "_reirin/daemon/stop",
+                json!({"force":false}),
+                input_rx,
+                deferred_commands,
+            )?;
             drop(wire);
             let deadline = Instant::now() + Duration::from_millis(3000);
             while endpoint::Stream::connect(endpoint).is_ok() {
@@ -286,15 +368,31 @@ fn connect(
             wire = Wire::open(
                 endpoint::ensure(endpoint, options.reirin_path.as_deref(), true)?,
                 state,
+                input_tx.clone(),
             )?;
-            configure_local(&mut wire, options)?;
-            initialized = wire.rpc("initialize", initialize(options));
+            configure_local(&mut wire, options, input_rx, deferred_commands)?;
+            initialized = wire.rpc(
+                "initialize",
+                initialize(options),
+                input_rx,
+                deferred_commands,
+            );
         }
     }
     let mut initialized = initialized?;
     if let Some(machine_id) = &options.machine_id {
-        wire.rpc("_reirin/remote/connect", json!({"machine_id":machine_id}))?;
-        initialized = wire.rpc("initialize", initialize(options))?;
+        wire.rpc(
+            "_reirin/remote/connect",
+            json!({"machine_id":machine_id}),
+            input_rx,
+            deferred_commands,
+        )?;
+        initialized = wire.rpc(
+            "initialize",
+            initialize(options),
+            input_rx,
+            deferred_commands,
+        )?;
     }
     let major = initialized
         .value
@@ -308,45 +406,115 @@ fn connect(
     Ok((wire, initialized))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn drain_disconnected_inputs(
+    input_rx: &mpsc::Receiver<LoopInput>,
+    deferred_commands: &mut VecDeque<Command>,
+    attached: &mut BTreeSet<String>,
+    session_cursors: &mut BTreeMap<String, u64>,
+    applied_cursors: &mut BTreeMap<String, Arc<SessionCursor>>,
+    mut pending: Option<&mut BTreeMap<RequestId, Pending>>,
+    fail_message: &str,
+    state: &Arc<DeliveryState>,
+    callback: &Arc<dyn Fn(ClientDelivery) + Send + Sync>,
+) -> bool {
+    loop {
+        let command = if let Some(command) = deferred_commands.pop_front() {
+            command
+        } else {
+            match input_rx.try_recv() {
+                Ok(LoopInput::Command(command)) => command,
+                Ok(LoopInput::Frame { .. })
+                | Ok(LoopInput::ReaderClosed { .. })
+                | Ok(LoopInput::Wake) => continue,
+                Err(mpsc::TryRecvError::Empty) => return true,
+                Err(mpsc::TryRecvError::Disconnected) => return false,
+            }
+        };
+        match command {
+            Command::Stop => return false,
+            Command::Attach(session) => {
+                attached.insert(session);
+            }
+            Command::Detach(session) => {
+                attached.remove(&session);
+                session_cursors.remove(&session);
+                applied_cursors.remove(&session);
+            }
+            Command::Forget(id) => {
+                if let Some(pending) = pending.as_deref_mut() {
+                    pending.remove(&id);
+                }
+            }
+            Command::Request { id, reply, .. } => {
+                fail(id, reply, fail_message, true, state, callback);
+            }
+            Command::Respond { .. } | Command::Reconnect => {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run(
     options: ClientOptions,
     endpoint: Endpoint,
-    commands: mpsc::Receiver<Command>,
+    input_tx: mpsc::Sender<LoopInput>,
+    input_rx: mpsc::Receiver<LoopInput>,
     ids: Arc<AtomicU64>,
     state: Arc<DeliveryState>,
     callback: Arc<dyn Fn(ClientDelivery) + Send + Sync>,
+    #[cfg(test)] loop_counter: Option<Arc<AtomicU64>>,
 ) {
     let mut attached = BTreeSet::<String>::new();
     let mut session_cursors = BTreeMap::<String, u64>::new();
     let mut applied_cursors = BTreeMap::<String, Arc<SessionCursor>>::new();
+    let mut deferred_commands = VecDeque::<Command>::new();
     let mut daemon_seq = 0_u64;
     let mut delay = Duration::from_millis(100);
     loop {
         // Failed-connect statuses are consumer-owned too. Do not accumulate a
         // fresh pair on every retry while the UI still holds the previous pair.
+        if !drain_disconnected_inputs(
+            &input_rx,
+            &mut deferred_commands,
+            &mut attached,
+            &mut session_cursors,
+            &mut applied_cursors,
+            None,
+            "daemon disconnected",
+            &state,
+            &callback,
+        ) {
+            return;
+        }
         while !state.wait_for_drain_timeout(Duration::from_millis(10)) {
-            match commands.try_recv() {
-                Ok(Command::Stop) | Err(mpsc::TryRecvError::Disconnected) => return,
-                Ok(Command::Attach(session)) => {
-                    attached.insert(session);
-                }
-                Ok(Command::Detach(session)) => {
-                    attached.remove(&session);
-                    session_cursors.remove(&session);
-                    applied_cursors.remove(&session);
-                }
-                Ok(Command::Request { id, reply, .. }) => {
-                    fail(id, reply, "daemon disconnected", true, &state, &callback);
-                }
-                Ok(Command::Forget(_))
-                | Ok(Command::Respond { .. })
-                | Ok(Command::Reconnect)
-                | Err(mpsc::TryRecvError::Empty) => {}
+            if !drain_disconnected_inputs(
+                &input_rx,
+                &mut deferred_commands,
+                &mut attached,
+                &mut session_cursors,
+                &mut applied_cursors,
+                None,
+                "daemon disconnected",
+                &state,
+                &callback,
+            ) {
+                return;
             }
         }
-        let (mut wire, initialized) = match connect(&options, &endpoint, &state) {
+        let (mut wire, initialized) = match connect(
+            &options,
+            &endpoint,
+            &state,
+            &input_tx,
+            &input_rx,
+            &mut deferred_commands,
+        ) {
             Ok(connection) => connection,
             Err(error) => {
+                if matches!(deferred_commands.front(), Some(Command::Stop)) {
+                    return;
+                }
                 emit(
                     &state,
                     &callback,
@@ -355,7 +523,8 @@ pub(crate) fn run(
                 emit(&state, &callback, ClientEvent::Reconnecting);
                 if !wait_backoff(
                     delay,
-                    &commands,
+                    &input_rx,
+                    &mut deferred_commands,
                     &mut attached,
                     &mut session_cursors,
                     &mut applied_cursors,
@@ -396,6 +565,10 @@ pub(crate) fn run(
             error
         } else {
             'connected: loop {
+                #[cfg(test)]
+                if let Some(counter) = &loop_counter {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
                 if materialized_pending
                     .as_ref()
                     .is_some_and(FrameCompletion::is_complete)
@@ -410,23 +583,49 @@ pub(crate) fn run(
                     break 'connected error;
                 }
                 for _ in 0..128 {
-                    if !state.is_current(wire.epoch) {
+                    if !state.is_current(wire.delivery_epoch) {
                         budget_resync = true;
                         break 'connected Error::Protocol(
                             "pending delivery byte budget requires resync".into(),
                         );
                     }
-                    let frame = if let Some(frame) = ready.pop_front() {
-                        frame
+                    let Some(frame) = (if let Some(frame) = ready.pop_front() {
+                        Some(frame)
                     } else {
-                        match wire.incoming.try_recv() {
-                            Ok(Ok(frame)) => frame,
-                            Ok(Err(error)) => break 'connected error,
-                            Err(mpsc::TryRecvError::Disconnected) => {
-                                break 'connected Error::Disconnected;
+                        loop {
+                            match input_rx.try_recv() {
+                                Ok(LoopInput::Frame { epoch, frame }) => {
+                                    if epoch != wire.epoch {
+                                        continue;
+                                    }
+                                    match frame {
+                                        Ok(frame) => break Some(frame),
+                                        Err(error) => break 'connected error,
+                                    }
+                                }
+                                Ok(LoopInput::ReaderClosed { epoch }) => {
+                                    if epoch != wire.epoch {
+                                        continue;
+                                    }
+                                    if !state.is_current(wire.delivery_epoch) {
+                                        budget_resync = true;
+                                        break 'connected Error::Protocol(
+                                            "pending delivery byte budget requires resync".into(),
+                                        );
+                                    }
+                                    break 'connected Error::Disconnected;
+                                }
+                                Ok(LoopInput::Command(Command::Stop)) => return,
+                                Ok(LoopInput::Command(command)) => {
+                                    deferred_commands.push_back(command);
+                                }
+                                Ok(LoopInput::Wake) => {}
+                                Err(mpsc::TryRecvError::Empty) => break None,
+                                Err(mpsc::TryRecvError::Disconnected) => return,
                             }
-                            Err(mpsc::TryRecvError::Empty) => break,
                         }
+                    }) else {
+                        break;
                     };
                     if frame.value.get("method").and_then(Value::as_str)
                         == Some("_reirin/session/event")
@@ -775,23 +974,7 @@ pub(crate) fn run(
                     synced = true;
                     delay = Duration::from_millis(100);
                 }
-                let mut next_command = if !ready.is_empty()
-                    || !chunk_requests.is_empty()
-                    || !hydration_jobs.is_empty()
-                {
-                    match commands.try_recv() {
-                        Ok(command) => Some(command),
-                        Err(mpsc::TryRecvError::Empty) => None,
-                        Err(mpsc::TryRecvError::Disconnected) => return,
-                    }
-                } else {
-                    match commands.recv_timeout(Duration::from_millis(5)) {
-                        Ok(command) => Some(command),
-                        Err(mpsc::RecvTimeoutError::Timeout) => None,
-                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                    }
-                };
-                while let Some(command) = next_command {
+                while let Some(command) = deferred_commands.pop_front() {
                     match command {
                         Command::Stop => return,
                         Command::Reconnect => {}
@@ -915,11 +1098,6 @@ pub(crate) fn run(
                             }
                         }
                     }
-                    next_command = match commands.try_recv() {
-                        Ok(command) => Some(command),
-                        Err(mpsc::TryRecvError::Empty) => None,
-                        Err(mpsc::TryRecvError::Disconnected) => return,
-                    };
                 }
                 if materialized_pending
                     .as_ref()
@@ -927,31 +1105,49 @@ pub(crate) fn run(
                 {
                     materialized_pending = None;
                 }
-                if ready.is_empty()
-                    && (!chunk_requests.is_empty()
-                        || (materialized_pending.is_some() && !hydration_jobs.is_empty()))
-                {
-                    if !state.is_current(wire.epoch) {
-                        budget_resync = true;
-                        break 'connected Error::Protocol(
-                            "pending delivery byte budget requires resync".into(),
-                        );
-                    }
-                    match wire.incoming.recv_timeout(Duration::from_millis(2)) {
-                        Ok(Ok(frame)) => ready.push_back(frame),
-                        Ok(Err(error)) => break 'connected error,
-                        Err(mpsc::RecvTimeoutError::Disconnected) => {
-                            break 'connected Error::Disconnected;
+                if !state.is_current(wire.delivery_epoch) {
+                    budget_resync = true;
+                    break 'connected Error::Protocol(
+                        "pending delivery byte budget requires resync".into(),
+                    );
+                }
+                let can_request_chunk = materialized_pending.is_none()
+                    && chunk_requests.is_empty()
+                    && !hydration_jobs.is_empty();
+                if ready.is_empty() && deferred_commands.is_empty() && !can_request_chunk {
+                    match input_rx.recv() {
+                        Ok(LoopInput::Command(Command::Stop)) => return,
+                        Ok(LoopInput::Command(command)) => deferred_commands.push_back(command),
+                        Ok(LoopInput::Frame { epoch, frame }) => {
+                            if epoch == wire.epoch {
+                                match frame {
+                                    Ok(frame) => ready.push_back(frame),
+                                    Err(error) => break 'connected error,
+                                }
+                            }
                         }
-                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Ok(LoopInput::ReaderClosed { epoch }) => {
+                            if epoch == wire.epoch {
+                                if !state.is_current(wire.delivery_epoch) {
+                                    budget_resync = true;
+                                    break 'connected Error::Protocol(
+                                        "pending delivery byte budget requires resync".into(),
+                                    );
+                                }
+                                break 'connected Error::Disconnected;
+                            }
+                        }
+                        Ok(LoopInput::Wake) => {}
+                        Err(_) => return,
                     }
                 }
             }
         };
         let failure_message = failure.to_string();
-        let epoch = wire.epoch;
-        // Overflow cancels the epoch; dropping the receiver immediately releases
-        // raw queued frames. Normal EOF leaves UI deliveries valid until applied.
+        let delivery_epoch = wire.delivery_epoch;
+        // Overflow cancels the epoch; dropping wire interrupts the reader and
+        // draining input_rx below releases any queued stale frames. Normal EOF
+        // leaves UI deliveries valid until applied.
         drop(wire);
         // Blocking callers have no response left to receive from this wire. Fail
         // them now; UI-owned valid frames and asynchronous failure callbacks drain
@@ -970,29 +1166,35 @@ pub(crate) fn run(
         drop(ready);
         drop(chunk_requests);
         drop(materialized_pending);
+        if !drain_disconnected_inputs(
+            &input_rx,
+            &mut deferred_commands,
+            &mut attached,
+            &mut session_cursors,
+            &mut applied_cursors,
+            Some(&mut pending),
+            failure_message.as_str(),
+            &state,
+            &callback,
+        ) {
+            return;
+        }
         while !state.wait_for_drain_timeout(Duration::from_millis(10)) {
-            match commands.try_recv() {
-                Ok(Command::Stop) | Err(mpsc::TryRecvError::Disconnected) => return,
-                Ok(Command::Attach(session)) => {
-                    attached.insert(session);
-                }
-                Ok(Command::Detach(session)) => {
-                    attached.remove(&session);
-                    session_cursors.remove(&session);
-                    applied_cursors.remove(&session);
-                }
-                Ok(Command::Forget(id)) => {
-                    pending.remove(&id);
-                }
-                Ok(Command::Request { id, reply, .. }) => {
-                    fail(id, reply, failure_message.as_str(), true, &state, &callback);
-                }
-                Ok(Command::Respond { .. })
-                | Ok(Command::Reconnect)
-                | Err(mpsc::TryRecvError::Empty) => {}
+            if !drain_disconnected_inputs(
+                &input_rx,
+                &mut deferred_commands,
+                &mut attached,
+                &mut session_cursors,
+                &mut applied_cursors,
+                Some(&mut pending),
+                failure_message.as_str(),
+                &state,
+                &callback,
+            ) {
+                return;
             }
         }
-        state.invalidate(epoch);
+        state.invalidate(delivery_epoch);
         session_cursors.retain(|session, received| {
             if let Some(applied) = applied_cursors
                 .get(session)
@@ -1017,25 +1219,36 @@ pub(crate) fn run(
         if daemon_stopped {
             emit(&state, &callback, ClientEvent::Stopped);
             loop {
-                match commands.recv() {
-                    Ok(Command::Stop) | Err(_) => return,
-                    Ok(Command::Reconnect) => {
+                let command = if let Some(command) = deferred_commands.pop_front() {
+                    command
+                } else {
+                    match input_rx.recv() {
+                        Ok(LoopInput::Command(command)) => command,
+                        Ok(LoopInput::Frame { .. })
+                        | Ok(LoopInput::ReaderClosed { .. })
+                        | Ok(LoopInput::Wake) => continue,
+                        Err(_) => return,
+                    }
+                };
+                match command {
+                    Command::Stop => return,
+                    Command::Reconnect => {
                         emit(&state, &callback, ClientEvent::Reconnecting);
                         delay = Duration::from_millis(100);
                         break;
                     }
-                    Ok(Command::Attach(session)) => {
+                    Command::Attach(session) => {
                         attached.insert(session);
                     }
-                    Ok(Command::Detach(session)) => {
+                    Command::Detach(session) => {
                         attached.remove(&session);
                         session_cursors.remove(&session);
                         applied_cursors.remove(&session);
                     }
-                    Ok(Command::Request { id, reply, .. }) => {
+                    Command::Request { id, reply, .. } => {
                         fail(id, reply, "daemon stopped", true, &state, &callback);
                     }
-                    Ok(Command::Forget(_)) | Ok(Command::Respond { .. }) => {}
+                    Command::Forget(_) | Command::Respond { .. } => {}
                 }
             }
         } else {
@@ -1048,7 +1261,8 @@ pub(crate) fn run(
             if budget_resync {
                 if !wait_backoff(
                     delay,
-                    &commands,
+                    &input_rx,
+                    &mut deferred_commands,
                     &mut attached,
                     &mut session_cursors,
                     &mut applied_cursors,
@@ -1063,9 +1277,11 @@ pub(crate) fn run(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn wait_backoff(
     delay: Duration,
-    commands: &mpsc::Receiver<Command>,
+    input_rx: &mpsc::Receiver<LoopInput>,
+    deferred_commands: &mut VecDeque<Command>,
     attached: &mut BTreeSet<String>,
     session_cursors: &mut BTreeMap<String, u64>,
     applied_cursors: &mut BTreeMap<String, Arc<SessionCursor>>,
@@ -1074,26 +1290,35 @@ fn wait_backoff(
 ) -> bool {
     let deadline = Instant::now() + delay;
     loop {
+        while let Some(command) = deferred_commands.pop_front() {
+            match command {
+                Command::Stop => return false,
+                Command::Attach(session) => {
+                    attached.insert(session);
+                }
+                Command::Detach(session) => {
+                    attached.remove(&session);
+                    session_cursors.remove(&session);
+                    applied_cursors.remove(&session);
+                }
+                Command::Request { id, reply, .. } => {
+                    fail(id, reply, "daemon disconnected", true, state, callback)
+                }
+                Command::Reconnect => return true,
+                Command::Forget(_) | Command::Respond { .. } => {}
+            }
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return true;
         }
-        match commands.recv_timeout(remaining) {
-            Ok(Command::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => return false,
-            Ok(Command::Attach(session)) => {
-                attached.insert(session);
-            }
-            Ok(Command::Detach(session)) => {
-                attached.remove(&session);
-                session_cursors.remove(&session);
-                applied_cursors.remove(&session);
-            }
-            Ok(Command::Request { id, reply, .. }) => {
-                fail(id, reply, "daemon disconnected", true, state, callback)
-            }
-            Ok(Command::Reconnect) => return true,
-            Ok(_) => {}
+        match input_rx.recv_timeout(remaining) {
+            Ok(LoopInput::Command(command)) => deferred_commands.push_back(command),
+            Ok(LoopInput::Frame { .. })
+            | Ok(LoopInput::ReaderClosed { .. })
+            | Ok(LoopInput::Wake) => {}
             Err(mpsc::RecvTimeoutError::Timeout) => return true,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return false,
         }
     }
 }
@@ -1236,6 +1461,7 @@ mod tests {
     #[test]
     fn wait_backoff_exits_promptly_on_stop_and_tracks_attachments() {
         let (tx, rx) = mpsc::channel();
+        let mut deferred_commands = VecDeque::new();
         let mut attached = BTreeSet::new();
         let mut session_cursors = BTreeMap::new();
         let mut applied_cursors = BTreeMap::new();
@@ -1243,12 +1469,16 @@ mod tests {
         let callback: Arc<dyn Fn(ClientDelivery) + Send + Sync> = Arc::new(|delivery| {
             let _ = delivery.apply(|_| {});
         });
-        tx.send(Command::Attach("s1".into())).unwrap();
-        tx.send(Command::Stop).unwrap();
+        tx.send(LoopInput::ReaderClosed { epoch: 999 }).unwrap();
+        tx.send(LoopInput::Wake).unwrap();
+        tx.send(LoopInput::Command(Command::Attach("s1".into())))
+            .unwrap();
+        tx.send(LoopInput::Command(Command::Stop)).unwrap();
         let started = Instant::now();
         let keep_running = wait_backoff(
             Duration::from_secs(2),
             &rx,
+            &mut deferred_commands,
             &mut attached,
             &mut session_cursors,
             &mut applied_cursors,
@@ -1377,6 +1607,281 @@ mod tests {
         assert!(
             elapsed < Duration::from_millis(350),
             "80 sequential chunks took {elapsed:?} (should run at socket speed, not 5ms/chunk)"
+        );
+        drop(client);
+        let _ = server.join();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn idle_connection_has_zero_wakeups_and_delivers_notifications_and_rpcs_immediately() {
+        use std::os::unix::net::UnixListener;
+
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let socket_path = std::env::temp_dir().join(format!(
+            "reirin-idle-lat-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _cleanup = Cleanup(socket_path.clone());
+        let listener = UnixListener::bind(&socket_path).unwrap();
+
+        let (notify_tx, notify_rx) = mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let mut notify_writer = stream.try_clone().unwrap();
+            let notifier = std::thread::spawn(move || {
+                if notify_rx.recv().is_ok() {
+                    let line = serde_json::to_vec(&json!({
+                        "jsonrpc": "2.0",
+                        "method": "_reirin/daemon/event",
+                        "params": {"seq": 1, "type": "ping"}
+                    }))
+                    .unwrap();
+                    let _ = notify_writer.write_all(&line);
+                    let _ = notify_writer.write_all(b"\n");
+                    let _ = notify_writer.flush();
+                }
+            });
+            let mut reader = BufReader::new(stream);
+            while let Ok((req, _)) = read_line(&mut reader) {
+                let id = req["id"].clone();
+                let method = req["method"].as_str().unwrap_or("");
+                let result = match method {
+                    "_reirin/connection/configure" => json!({}),
+                    "initialize" => json!({"_meta": {"reirin": {"reirin_protocol": 1}}}),
+                    "_reirin/daemon/subscribe" => json!({"seq": 0}),
+                    "echo" => req["params"].clone(),
+                    _ => json!({}),
+                };
+                let line =
+                    serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": id, "result": result}))
+                        .unwrap();
+                if writer.write_all(&line).is_err()
+                    || writer.write_all(b"\n").is_err()
+                    || writer.flush().is_err()
+                {
+                    break;
+                }
+            }
+            let _ = notifier.join();
+        });
+
+        let loop_counter = Arc::new(AtomicU64::new(0));
+        let (events_tx, events_rx) = mpsc::channel();
+        let client = crate::Client::connect_with_loop_counter(
+            ClientOptions {
+                endpoint: Some(Endpoint::Unix {
+                    primary: socket_path,
+                    anchor: None,
+                }),
+                autostart: false,
+                ..ClientOptions::default()
+            },
+            Arc::clone(&loop_counter),
+            move |delivery| {
+                let _ = events_tx.send(delivery);
+            },
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let delivery = events_rx.recv_timeout(remaining).unwrap();
+            let mut subscribed = false;
+            assert!(delivery.apply(|event| {
+                if matches!(event, ClientEvent::DaemonSubscribed { .. }) {
+                    subscribed = true;
+                }
+            }));
+            if subscribed {
+                break;
+            }
+        }
+        // Let the worker settle into its blocking idle wait.
+        std::thread::sleep(Duration::from_millis(20));
+
+        let idle_before = loop_counter.load(Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(250));
+        let idle_after = loop_counter.load(Ordering::Relaxed);
+        let idle_wakeups = idle_after - idle_before;
+        assert_eq!(
+            idle_wakeups, 0,
+            "idle connection woke up {idle_wakeups} times during 250ms idle sleep"
+        );
+
+        // Verify unsolicited daemon notification is delivered immediately without a 5ms poll delay.
+        let notify_start = Instant::now();
+        notify_tx.send(()).unwrap();
+        let delivery = events_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let notify_latency = notify_start.elapsed();
+        assert!(delivery.apply(|event| {
+            assert!(matches!(
+                event,
+                ClientEvent::Notification { method, .. } if method == "_reirin/daemon/event"
+            ));
+        }));
+        assert!(
+            notify_latency < Duration::from_millis(25),
+            "daemon notification took {notify_latency:?}"
+        );
+
+        // Verify 50 sequential RPCs run at socket speed rather than 5ms/call.
+        let mut latencies = Vec::with_capacity(50);
+        let burst_start = Instant::now();
+        for i in 0..50_u64 {
+            let start = Instant::now();
+            let reply = client
+                .call("echo", json!({"i": i}), Duration::from_secs(2))
+                .unwrap();
+            latencies.push(start.elapsed());
+            assert!(reply.apply(|result| {
+                assert_eq!(result.unwrap()["i"], i);
+            }));
+        }
+        let burst_total = burst_start.elapsed();
+        latencies.sort();
+        let p95 = latencies[(latencies.len() * 95) / 100];
+        assert!(
+            burst_total < Duration::from_millis(150),
+            "50 sequential RPCs took {burst_total:?} (p95 {p95:?})"
+        );
+        assert!(
+            p95 < Duration::from_millis(4),
+            "sequential RPC p95 latency was {p95:?} (total {burst_total:?})"
+        );
+
+        drop(notify_tx);
+        drop(client);
+        let _ = server.join();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn abandoned_envelope_while_idle_wakes_worker_and_resyncs() {
+        use std::os::unix::net::UnixListener;
+
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let socket_path = std::env::temp_dir().join(format!(
+            "reirin-idle-abandon-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _cleanup = Cleanup(socket_path.clone());
+        let listener = UnixListener::bind(&socket_path).unwrap();
+
+        let server = std::thread::spawn(move || {
+            for connection_index in 0..2 {
+                let (stream, _) = listener.accept().unwrap();
+                let mut writer = stream.try_clone().unwrap();
+                let mut reader = BufReader::new(stream);
+                while let Ok((req, _)) = read_line(&mut reader) {
+                    let id = req["id"].clone();
+                    let method = req["method"].as_str().unwrap_or("");
+                    let result = match method {
+                        "_reirin/connection/configure" => json!({}),
+                        "initialize" => json!({
+                            "connection": connection_index,
+                            "_meta": {"reirin": {"reirin_protocol": 1}}
+                        }),
+                        "_reirin/daemon/subscribe" => json!({"seq": 0}),
+                        _ => json!({}),
+                    };
+                    let line =
+                        serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": id, "result": result}))
+                            .unwrap();
+                    if writer.write_all(&line).is_err()
+                        || writer.write_all(b"\n").is_err()
+                        || writer.flush().is_err()
+                    {
+                        break;
+                    }
+                    if method == "_reirin/daemon/subscribe" && connection_index == 0 {
+                        let event = serde_json::to_vec(&json!({
+                            "jsonrpc": "2.0",
+                            "method": "_reirin/daemon/event",
+                            "params": {"seq": 1, "type": "ping"}
+                        }))
+                        .unwrap();
+                        if writer.write_all(&event).is_err()
+                            || writer.write_all(b"\n").is_err()
+                            || writer.flush().is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let (events_tx, events_rx) = mpsc::channel();
+        let client = crate::Client::connect(
+            ClientOptions {
+                endpoint: Some(Endpoint::Unix {
+                    primary: socket_path,
+                    anchor: None,
+                }),
+                autostart: false,
+                ..ClientOptions::default()
+            },
+            move |delivery| {
+                let _ = events_tx.send(delivery);
+            },
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let abandoned = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let delivery = events_rx.recv_timeout(remaining).unwrap();
+            if matches!(delivery.event(), ClientEvent::Notification { .. }) {
+                break delivery;
+            }
+            assert!(delivery.apply(|_| {}));
+        };
+        // Let the worker enter its blocking idle wait before abandoning the envelope.
+        std::thread::sleep(Duration::from_millis(20));
+        drop(abandoned);
+
+        let mut reconnected = false;
+        let resync_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < resync_deadline {
+            let remaining = resync_deadline.saturating_duration_since(Instant::now());
+            let delivery = events_rx.recv_timeout(remaining).unwrap();
+            let _ = delivery.apply(|event| {
+                if let ClientEvent::Connected(value) = event
+                    && value["connection"] == 1
+                {
+                    reconnected = true;
+                }
+            });
+            if reconnected {
+                break;
+            }
+        }
+        assert!(
+            reconnected,
+            "abandoned envelope while idle should wake worker and reconnect"
         );
         drop(client);
         let _ = server.join();
