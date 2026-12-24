@@ -34,8 +34,43 @@
       font-display: swap;
     }
     * { box-sizing: border-box; }
-    html, body, #terminal { width: 100%; height: 100%; margin: 0; }
+    html, body, main, #terminal { width: 100%; height: 100%; margin: 0; }
     html, body { overflow: hidden; background: #111; }
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      clip-path: inset(50%);
+      white-space: nowrap;
+      border: 0;
+    }
+    button.sr-only:focus {
+      position: fixed;
+      top: 8px;
+      left: 8px;
+      z-index: 1000;
+      width: auto;
+      max-width: calc(100vw - 16px);
+      height: auto;
+      margin: 0;
+      padding: 6px 12px;
+      overflow: visible;
+      clip: auto;
+      clip-path: none;
+      white-space: normal;
+      background: #1a1a1a;
+      color: #f2f2f2;
+      border: 2px solid #f2f2f2;
+      border-radius: 4px;
+      font: 14px/1.25 "Geist Mono", monospace;
+      outline: 2px solid #7cc4ff;
+      outline-offset: 2px;
+      cursor: pointer;
+    }
     #terminal .xterm {
       width: 100%;
       height: 100%;
@@ -56,7 +91,12 @@
   </script>
 </head>
 <body>
-  <div id="terminal"></div>
+  <main>
+    <h1 class="sr-only">reirin terminal WebAssembly demo</h1>
+    <p id="terminal-instructions" class="sr-only">Press Ctrl+Shift+M to exit terminal focus.</p>
+    <button id="terminal-focus-exit" type="button" class="sr-only">Return to terminal (Ctrl+Shift+M)</button>
+    <div id="terminal"></div>
+  </main>
   <script type="module">
     import { Terminal } from "@xterm/xterm";
     import { FitAddon } from "@xterm/addon-fit";
@@ -72,6 +112,7 @@
       fontWeightBold: 600,
       lineHeight: 1.25,
       letterSpacing: 0,
+      screenReaderMode: true,
       scrollback: 5000,
       scrollOnUserInput: true,
       theme: {
@@ -83,9 +124,39 @@
       },
     });
     await document.fonts.load('14px "Geist Mono"');
+    const terminalContainer = document.querySelector("#terminal");
+    const focusExitButton = document.querySelector("#terminal-focus-exit");
     const fitAddon = new FitAddon();
     terminal.loadAddon(fitAddon);
-    terminal.open(document.querySelector("#terminal"));
+    terminal.open(terminalContainer);
+    const terminalInput = terminal.textarea || terminalContainer.querySelector(".xterm-helper-textarea");
+    if (terminalInput) {
+      terminalInput.setAttribute("aria-label", "reirin terminal input");
+      terminalInput.setAttribute("aria-describedby", "terminal-instructions");
+    }
+    const isFocusExitShortcut = (event) =>
+      event.ctrlKey && event.shiftKey && !event.altKey && !event.metaKey &&
+      (event.key.toLowerCase() === "m" || event.code === "KeyM");
+    const returnFocusToTerminal = () => {
+      if (terminalInput) terminalInput.tabIndex = 0;
+      terminal.focus();
+    };
+    terminalContainer.addEventListener("keydown", (event) => {
+      if (!isFocusExitShortcut(event)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (terminalInput) terminalInput.tabIndex = -1;
+      focusExitButton.focus();
+    }, true);
+    terminalContainer.addEventListener("pointerdown", () => {
+      if (terminalInput && terminalInput.tabIndex !== 0) terminalInput.tabIndex = 0;
+    });
+    focusExitButton.addEventListener("click", returnFocusToTerminal);
+    focusExitButton.addEventListener("keydown", (event) => {
+      if (!isFocusExitShortcut(event)) return;
+      event.preventDefault();
+      returnFocusToTerminal();
+    });
     fitAddon.fit();
 
     let fitFrame = null;
@@ -96,7 +167,7 @@
         fitAddon.fit();
       });
     });
-    resizeObserver.observe(document.querySelector("#terminal"));
+    resizeObserver.observe(terminalContainer);
     terminal.focus();
 
     const configStore = {
