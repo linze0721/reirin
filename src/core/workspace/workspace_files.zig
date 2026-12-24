@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const telemetry = @import("../telemetry/telemetry.zig");
 const ignored_dirs = @import("ignored_dirs.zig");
 const io_mod = @import("../shared/io.zig");
+const pathing = @import("pathing.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
 
 const Allocator = std.mem.Allocator;
@@ -26,6 +27,7 @@ pub const Options = struct {
     candidate_cap: usize = default_candidate_cap,
     git_stdout_limit: usize = default_git_stdout_limit,
     ignored_names: []const []const u8 = ignored_dirs.ignored_directory_names,
+    excluded_absolute_roots: []const []const u8 = &.{},
     force_fallback: bool = false,
     include_untracked: bool = false,
     only_untracked: bool = false,
@@ -92,8 +94,13 @@ pub const DiscoveryMemo = struct {
         for (options.ignored_names, 0..) |name, index| {
             owned_names[index] = try arena.dupe(u8, name);
         }
+        const owned_excluded = try arena.alloc([]const u8, options.excluded_absolute_roots.len);
+        for (options.excluded_absolute_roots, 0..) |excluded, index| {
+            owned_excluded[index] = try arena.dupe(u8, excluded);
+        }
         var owned_options = options;
         owned_options.ignored_names = owned_names;
+        owned_options.excluded_absolute_roots = owned_excluded;
         const outcome: anyerror!Result = discoverWithStop(arena, owned_root, owned_options, null, trustedGitExecutable());
         self.entries.appendAssumeCapacity(.{ .root = owned_root, .options = owned_options, .outcome = outcome });
         return outcome;
@@ -101,13 +108,19 @@ pub const DiscoveryMemo = struct {
 
     fn optionsEqual(a: Options, b: Options) bool {
         inline for (std.meta.fields(Options)) |field| {
-            if (comptime !std.mem.eql(u8, field.name, "ignored_names")) {
+            if (comptime !std.mem.eql(u8, field.name, "ignored_names") and
+                !std.mem.eql(u8, field.name, "excluded_absolute_roots"))
+            {
                 if (@field(a, field.name) != @field(b, field.name)) return false;
             }
         }
         if (a.ignored_names.len != b.ignored_names.len) return false;
         for (a.ignored_names, b.ignored_names) |a_name, b_name| {
             if (!std.mem.eql(u8, a_name, b_name)) return false;
+        }
+        if (a.excluded_absolute_roots.len != b.excluded_absolute_roots.len) return false;
+        for (a.excluded_absolute_roots, b.excluded_absolute_roots) |a_root, b_root| {
+            if (!std.mem.eql(u8, a_root, b_root)) return false;
         }
         return true;
     }
@@ -152,7 +165,9 @@ fn discoverWithStop(
     git_executable: ?[]const u8,
 ) !Result {
     try checkCanceled(stop_requested);
-    if (workspace_root.len == 0) {
+    if (workspace_root.len == 0 or
+        (options.excluded_absolute_roots.len > 0 and pathing.isWithinAnyDir(workspace_root, options.excluded_absolute_roots)))
+    {
         return .{
             .files = &.{},
             .source = .recursive,
@@ -167,7 +182,7 @@ fn discoverWithStop(
             break :git;
         };
         if (gitRawList(arena, workspace_root, options, stop_requested, executable)) |raw| {
-            const parsed = try parseRawList(arena, raw, .git, options);
+            const parsed = try parseRawList(arena, workspace_root, raw, .git, options);
             if (options.only_untracked or
                 options.git_worktree_is_authoritative or
                 parsed.files.len > 0 or
@@ -200,7 +215,9 @@ fn discoverDirectoriesWithStop(
     git_executable: ?[]const u8,
 ) !DirectoryResult {
     try checkCanceled(stop_requested);
-    if (workspace_root.len == 0) {
+    if (workspace_root.len == 0 or
+        (options.excluded_absolute_roots.len > 0 and pathing.isWithinAnyDir(workspace_root, options.excluded_absolute_roots)))
+    {
         return .{
             .directories = &.{},
             .source = .recursive,
@@ -572,7 +589,7 @@ fn checkCanceled(stop_requested: ?*std.atomic.Value(bool)) !void {
     }
 }
 
-fn parseRawList(arena: Allocator, raw: []const u8, source: Source, options: Options) !Result {
+fn parseRawList(arena: Allocator, workspace_root: []const u8, raw: []const u8, source: Source, options: Options) !Result {
     var files: std.ArrayList([]const u8) = .empty;
     errdefer files.deinit(arena);
 
@@ -585,6 +602,7 @@ fn parseRawList(arena: Allocator, raw: []const u8, source: Source, options: Opti
         if (trimmed.len == 0) continue;
         if (!options.include_hidden and pathContainsHiddenDirectoryComponent(trimmed)) continue;
         if (source != .git and pathContainsIgnoredDir(options.ignored_names, trimmed)) continue;
+        if (try isExcludedAbsolutePath(arena, workspace_root, trimmed, options.excluded_absolute_roots)) continue;
         if (trimmed.len > max_relative_path_bytes) {
             skipped_overlong += 1;
             continue;
@@ -721,11 +739,18 @@ fn walkWorkspacePaths(
                 .file, .sym_link => {
                     if (target != .files) continue;
                     if (isIgnoredName(options.ignored_names, entry.name)) continue;
+                    const rel = try joinRelative(arena, top.prefix, entry.name);
+                    if (try isExcludedAbsolutePath(arena, workspace_root, rel, options.excluded_absolute_roots) or
+                        (entry.kind == .sym_link and try isExcludedSymlinkTarget(arena, workspace_root, rel, options.excluded_absolute_roots)))
+                    {
+                        mem_utils.free(arena, rel);
+                        continue;
+                    }
                     if (paths.items.len >= options.candidate_cap) {
+                        mem_utils.free(arena, rel);
                         incomplete = true;
                         break;
                     }
-                    const rel = try joinRelative(arena, top.prefix, entry.name);
                     if (rel.len > max_relative_path_bytes) {
                         mem_utils.free(arena, rel);
                         skipped_overlong += 1;
@@ -738,6 +763,10 @@ fn walkWorkspacePaths(
                     if (isIgnoredName(options.ignored_names, entry.name)) continue;
                     const new_prefix = try joinRelative(arena, top.prefix, entry.name);
                     errdefer mem_utils.free(arena, new_prefix);
+                    if (try isExcludedAbsolutePath(arena, workspace_root, new_prefix, options.excluded_absolute_roots)) {
+                        mem_utils.free(arena, new_prefix);
+                        continue;
+                    }
                     if (ignored_paths) |ignored| {
                         if (ignored.contains(new_prefix)) {
                             mem_utils.free(arena, new_prefix);
@@ -830,6 +859,53 @@ pub fn isIgnoredName(ignored: []const []const u8, name: []const u8) bool {
         if (std.mem.eql(u8, name, entry)) return true;
     }
     return false;
+}
+
+pub fn isExcludedAbsolutePath(
+    arena: Allocator,
+    workspace_root: []const u8,
+    relative_path: []const u8,
+    excluded_roots: []const []const u8,
+) !bool {
+    if (excluded_roots.len == 0 or workspace_root.len == 0) return false;
+    var stack_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&stack_buf);
+    const joined = std.fs.path.join(fba.allocator(), &.{ workspace_root, relative_path }) catch |err| switch (err) {
+        error.OutOfMemory => {
+            const heap_joined = try std.fs.path.join(arena, &.{ workspace_root, relative_path });
+            defer mem_utils.free(arena, heap_joined);
+            return pathing.isWithinAnyDir(heap_joined, excluded_roots);
+        },
+    };
+    return pathing.isWithinAnyDir(joined, excluded_roots);
+}
+
+pub fn isExcludedSymlinkTarget(
+    arena: Allocator,
+    workspace_root: []const u8,
+    relative_path: []const u8,
+    excluded_roots: []const []const u8,
+) !bool {
+    if (excluded_roots.len == 0 or workspace_root.len == 0) return false;
+    const abs_path = try std.fs.path.join(arena, &.{ workspace_root, relative_path });
+    defer mem_utils.free(arena, abs_path);
+    if (io_mod.realpathAlloc(arena, abs_path)) |resolved| {
+        defer mem_utils.free(arena, resolved);
+        return pathing.isWithinAnyDir(resolved, excluded_roots);
+    } else |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {},
+    }
+    var link_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const target_len = std.Io.Dir.cwd().readLink(io_mod.getIo(), abs_path, &link_buf) catch return false;
+    const target = link_buf[0..target_len];
+    const parent = std.fs.path.dirname(abs_path) orelse workspace_root;
+    const resolved_target = if (std.fs.path.isAbsolute(target))
+        try std.fs.path.resolve(arena, &.{target})
+    else
+        try std.fs.path.resolve(arena, &.{ parent, target });
+    defer mem_utils.free(arena, resolved_target);
+    return pathing.isWithinAnyDir(resolved_target, excluded_roots);
 }
 
 fn writeTestFile(dir: std.Io.Dir, path: []const u8, content: []const u8) !void {
@@ -934,6 +1010,8 @@ test "workspace glob discovery memo distinguishes every option and ignored-name 
                 @field(different, field.name) += 1;
             } else if (comptime field.type == bool) {
                 @field(different, field.name) = !@field(different, field.name);
+            } else if (comptime std.mem.eql(u8, field.name, "excluded_absolute_roots")) {
+                different.excluded_absolute_roots = &.{"/definitely/missing/reirin-memo-excluded"};
             } else {
                 @compileError("add a distinct value for this discovery option");
             }
@@ -1038,7 +1116,7 @@ test "workspace file provider parses raw git lists with cap hidden filtering and
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
 
-    const capped = try parseRawList(arena_state.allocator(), "a.zig\x00b.zig\x00c.zig\x00", .git, .{ .candidate_cap = 2 });
+    const capped = try parseRawList(arena_state.allocator(), "", "a.zig\x00b.zig\x00c.zig\x00", .git, .{ .candidate_cap = 2 });
     try std.testing.expectEqual(@as(usize, 2), capped.files.len);
     try std.testing.expect(capped.incomplete);
     try std.testing.expectEqual(CapReason.candidate_cap, capped.cap_reason.?);
@@ -1046,7 +1124,7 @@ test "workspace file provider parses raw git lists with cap hidden filtering and
     try std.testing.expectEqualStrings("b.zig", capped.files[1]);
 
     const raw = "build/script.ts\x00.eslint-plugin-local/rule.ts\x00src/.esbuild.ts\x00src/main.ts\x00";
-    const result = try parseRawList(arena_state.allocator(), raw, .git, .{});
+    const result = try parseRawList(arena_state.allocator(), "", raw, .git, .{});
     try std.testing.expectEqual(@as(usize, 3), result.files.len);
     try std.testing.expect(containsPath(result.files, "build/script.ts"));
     try std.testing.expect(containsPath(result.files, "src/.esbuild.ts"));
@@ -1058,7 +1136,7 @@ test "workspace file provider parses raw git lists with cap hidden filtering and
     @memset(long_path, 'a');
     const overlong_raw = try std.mem.concat(std.testing.allocator, u8, &.{ "kept.zig\x00", long_path, "\x00also-kept.zig\x00" });
     defer std.testing.allocator.free(overlong_raw);
-    const overlong = try parseRawList(arena_state.allocator(), overlong_raw, .git, .{});
+    const overlong = try parseRawList(arena_state.allocator(), "", overlong_raw, .git, .{});
     try std.testing.expectEqual(@as(usize, 2), overlong.files.len);
     try std.testing.expectEqual(@as(usize, 1), overlong.skipped_overlong);
     try std.testing.expect(containsPath(overlong.files, "kept.zig"));
@@ -1509,4 +1587,58 @@ test "workspace cancellable process stop before completion signals owned identit
     var status: if (builtin.link_libc) c_int else u32 = undefined;
     const waited = std.posix.system.waitpid(boundary.observed_id.?, &status, std.posix.W.NOHANG);
     try std.testing.expectEqual(std.posix.E.CHILD, std.posix.errno(waited));
+}
+
+test "workspace discovery prunes excluded absolute roots symlinks and keys DiscoveryMemo by exclusions" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try writeTestFile(tmp.dir, ".reirin/canary.txt", "secret\n");
+    try writeTestFile(tmp.dir, ".reirin-sibling/ok.txt", "ok\n");
+    try writeTestFile(tmp.dir, "agent/stderr.log", "secret\n");
+    try writeTestFile(tmp.dir, "urgent/info.log", "ok\n");
+
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const excluded_reirin = try std.fs.path.join(arena, &.{ root, ".reirin" });
+    const excluded_agent = try std.fs.path.join(arena, &.{ root, "agent" });
+
+    if (comptime builtin.os.tag != .windows) {
+        try tmp.dir.symLink(io_mod.getIo(), ".reirin/canary.txt", "link-to-canary.txt", .{});
+    }
+
+    var memo = DiscoveryMemo.init(alloc);
+    defer memo.deinit();
+
+    const unfiltered = try memo.discover(root, .{
+        .force_fallback = true,
+        .include_hidden = true,
+        .sort_paths = true,
+    });
+    try std.testing.expect(containsPath(unfiltered.files, ".reirin/canary.txt"));
+    try std.testing.expect(containsPath(unfiltered.files, "agent/stderr.log"));
+
+    const excluded_roots = [_][]const u8{ excluded_reirin, excluded_agent };
+    const filtered = try memo.discover(root, .{
+        .force_fallback = true,
+        .include_hidden = true,
+        .sort_paths = true,
+        .excluded_absolute_roots = &excluded_roots,
+    });
+    try std.testing.expect(!containsPath(filtered.files, ".reirin/canary.txt"));
+    try std.testing.expect(!containsPath(filtered.files, "agent/stderr.log"));
+    try std.testing.expect(!containsPath(filtered.files, "link-to-canary.txt"));
+    try std.testing.expect(containsPath(filtered.files, ".reirin-sibling/ok.txt"));
+    try std.testing.expect(containsPath(filtered.files, "urgent/info.log"));
+
+    const raw_filtered = try parseRawList(arena, root, ".reirin/canary.txt\x00agent/stderr.log\x00urgent/info.log\x00", .git, .{
+        .include_hidden = true,
+        .excluded_absolute_roots = &excluded_roots,
+    });
+    try std.testing.expectEqual(@as(usize, 1), raw_filtered.files.len);
+    try std.testing.expectEqualStrings("urgent/info.log", raw_filtered.files[0]);
 }
