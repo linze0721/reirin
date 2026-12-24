@@ -28,6 +28,11 @@ try {
   assert.match(sdk, new RegExp(`from "\\./${manifest.wasmModule.file.replaceAll(".", "\\.")}";`));
   assert.doesNotMatch(sdk, /from "\.\/wasm-module\.js";/);
 
+  const html = await readFile(join(temp, manifest.html), "utf8");
+  assert.match(html, /cursorBlink:\s*false/);
+  assert.match(html, /selectionBackground:\s*"#666666"/);
+  assert.match(html, /selectionForeground:\s*"#f2f2f2"/);
+
   const headers = await readFile(join(temp, "_headers"), "utf8");
   assert.ok(
     headers.includes(`/${manifest.wasmModule.file}\n  Cache-Control: public, max-age=31536000, immutable\n`),
