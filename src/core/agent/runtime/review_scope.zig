@@ -5,6 +5,8 @@ const types = @import("../../shared/types.zig");
 const session_usage = @import("../../session/session_usage.zig");
 const schema = @import("../../tooling/model_tool_schema.zig");
 const images = @import("../../images/image_attachments.zig");
+const model_provider = @import("../../config/model_provider.zig");
+const assembly_fingerprint = @import("assembly_fingerprint.zig");
 const Allocator = std.mem.Allocator;
 
 pub const UsageTarget = struct {
@@ -17,6 +19,8 @@ const Shared = struct {
     ref_count: std.atomic.Value(usize),
     parent: ?*Shared = null,
     arena: std.heap.ArenaAllocator,
+    source_provider_context: ?*anyopaque = null,
+    assembly_fingerprint: ?assembly_fingerprint.AssemblyFingerprint = null,
     provider: streams.Provider,
     credential: streams.CredentialLease,
     session_id: ?[]const u8,
@@ -51,6 +55,17 @@ pub const Snapshot = struct {
     data: streams.RequestData,
 
     pub fn init(backing: Allocator, provider: streams.Provider, credential: streams.CredentialLease, session_id: ?[]const u8, data: streams.RequestData) !Snapshot {
+        return initWithFingerprint(backing, provider, credential, session_id, data, null);
+    }
+
+    pub fn initWithFingerprint(
+        backing: Allocator,
+        provider: streams.Provider,
+        credential: streams.CredentialLease,
+        session_id: ?[]const u8,
+        data: streams.RequestData,
+        fingerprint: ?assembly_fingerprint.AssemblyFingerprint,
+    ) !Snapshot {
         const shared = try backing.create(Shared);
         errdefer backing.destroy(shared);
         var arena = std.heap.ArenaAllocator.init(backing);
@@ -72,6 +87,8 @@ pub const Snapshot = struct {
             .backing = backing,
             .ref_count = .init(1),
             .arena = arena,
+            .source_provider_context = provider.context,
+            .assembly_fingerprint = fingerprint,
             .provider = owned_provider,
             .credential = owned_credential,
             .session_id = owned_session_id,
@@ -118,6 +135,8 @@ pub const Snapshot = struct {
             .ref_count = .init(1),
             .parent = self.shared.retain(),
             .arena = arena,
+            .source_provider_context = self.shared.source_provider_context,
+            .assembly_fingerprint = self.shared.assembly_fingerprint,
             .provider = self.provider,
             .credential = self.credential,
             .session_id = self.session_id,
@@ -148,6 +167,8 @@ pub const Snapshot = struct {
             .ref_count = .init(1),
             .parent = self.shared,
             .arena = arena,
+            .source_provider_context = self.shared.source_provider_context,
+            .assembly_fingerprint = self.shared.assembly_fingerprint,
             .provider = self.provider,
             .credential = self.credential,
             .session_id = self.session_id,
@@ -155,6 +176,45 @@ pub const Snapshot = struct {
         };
         self.shared = child;
         self.data = data;
+    }
+
+    /// Returns true when the incoming request has the exact same provider,
+    /// credential, session, request configuration, instructions, tools, and
+    /// message prefix as this snapshot (`data.messages.len >= self.data.messages.len`).
+    pub fn matchesPrefix(
+        self: *const Snapshot,
+        provider: streams.Provider,
+        credential: streams.CredentialLease,
+        session_id: ?[]const u8,
+        data: streams.RequestData,
+        fingerprint: ?assembly_fingerprint.AssemblyFingerprint,
+    ) bool {
+        if (data.messages.len < self.data.messages.len) return false;
+        if (!providerEql(self.provider, self.shared.source_provider_context, provider)) return false;
+        if (!credentialEql(self.credential, credential)) return false;
+        if (!optionalBytesEql(self.session_id, session_id)) return false;
+        if (!std.mem.eql(u8, self.data.model, data.model)) return false;
+        if (self.data.tool_choice != data.tool_choice) return false;
+        if (self.data.vision_mode != data.vision_mode) return false;
+        if (!valueEql(self.data.provider_options, data.provider_options)) return false;
+        if (self.data.json_object != data.json_object) return false;
+        if (self.data.image_detail != data.image_detail) return false;
+        if (!verifiedImagesEql(self.data.verified_images, data.verified_images)) return false;
+        if (!responseFormatEql(self.data.response_format, data.response_format)) return false;
+
+        if (self.shared.assembly_fingerprint != null and fingerprint != null) {
+            if (!self.shared.assembly_fingerprint.?.eql(fingerprint.?)) return false;
+            if (data.tool_choice == .none or data.vision_mode == .required) {
+                if (!toolsEql(self.data.tools, data.tools)) return false;
+            } else if (!dynamicToolMetadataEql(self.data.tools.selected_dynamic, data.tools.selected_dynamic)) {
+                return false;
+            }
+        } else {
+            if (!chatMessagesEql(self.data.instructions, data.instructions)) return false;
+            if (!toolsEql(self.data.tools, data.tools)) return false;
+        }
+
+        return chatMessagesEql(self.data.messages, data.messages[0..self.data.messages.len]);
     }
 
     /// Copies every retained original user message into arena in projection order.
@@ -309,4 +369,191 @@ fn copyRequest(arena: Allocator, source: streams.RequestData) !streams.RequestDa
     // Every fork installs its own cancellation state at run time.
     data.budget = null;
     return data;
+}
+
+fn optionalBytesEql(a: ?[]const u8, b: ?[]const u8) bool {
+    if (a == null and b == null) return true;
+    if (a == null or b == null) return false;
+    return std.mem.eql(u8, a.?, b.?);
+}
+
+fn providerIdEql(a: model_provider.ProviderId, b: model_provider.ProviderId) bool {
+    if (!a.eql(b)) return false;
+    const ab = a.configured.binding;
+    const bb = b.configured.binding;
+    if (ab == null and bb == null) return true;
+    if (ab == null or bb == null) return false;
+    return std.mem.eql(u8, &ab.?, &bb.?);
+}
+
+fn providerEql(a: streams.Provider, source_context: ?*anyopaque, b: streams.Provider) bool {
+    if (a.stream_fn != b.stream_fn) return false;
+    if (a.build_request_fn != b.build_request_fn) return false;
+    if (a.project_replay_fn != b.project_replay_fn) return false;
+    if (a.snapshot_context_fn != b.snapshot_context_fn) return false;
+    if (!std.mem.eql(u8, a.name, b.name)) return false;
+    if (a.provider_id == null and b.provider_id == null) {
+        return source_context == b.context;
+    }
+    if (a.provider_id == null or b.provider_id == null) return false;
+    const a_id = a.provider_id.?;
+    const b_id = b.provider_id.?;
+    if (!providerIdEql(a_id, b_id)) return false;
+    if (source_context == b.context) return true;
+    return a_id.same_authority(b_id);
+}
+
+fn credentialEql(a: streams.CredentialLease, b: streams.CredentialLease) bool {
+    if (@intFromEnum(a) != @intFromEnum(b)) return false;
+    return switch (a) {
+        .host_managed => true,
+        .direct => |ad| blk: {
+            const bd = b.direct;
+            break :blk std.mem.eql(u8, ad.secret_bytes, bd.secret_bytes) and
+                ad.source == bd.source and
+                optionalBytesEql(ad.account_id, bd.account_id) and
+                optionalBytesEql(ad.tenant_context, bd.tenant_context);
+        },
+    };
+}
+
+fn verifiedImagesEql(a: ?[]const images.VerifiedSnapshot, b: ?[]const images.VerifiedSnapshot) bool {
+    if (a == null and b == null) return true;
+    if (a == null or b == null) return false;
+    const av = a.?;
+    const bv = b.?;
+    if (av.len != bv.len) return false;
+    for (av, bv) |x, y| {
+        if (!std.mem.eql(u8, x.bytes, y.bytes) or !std.mem.eql(u8, x.media_type, y.media_type)) return false;
+    }
+    return true;
+}
+
+fn responseFormatEql(a: ?streams.StructuredResponseFormat, b: ?streams.StructuredResponseFormat) bool {
+    if (a == null and b == null) return true;
+    if (a == null or b == null) return false;
+    const af = a.?;
+    const bf = b.?;
+    return std.mem.eql(u8, af.name, bf.name) and
+        std.mem.eql(u8, af.description, bf.description) and
+        jsonEql(af.schema, bf.schema);
+}
+
+fn dynamicToolMetadataEql(a: []const streams.DynamicFunctionTool, b: []const streams.DynamicFunctionTool) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| {
+        if (x.unavailable != y.unavailable) return false;
+        if (!valueEql(x.mcp_binding, y.mcp_binding)) return false;
+    }
+    return true;
+}
+
+fn toolsEql(a: streams.ToolSelection, b: streams.ToolSelection) bool {
+    if (a.computer != b.computer or
+        a.computer_display_width != b.computer_display_width or
+        a.computer_display_height != b.computer_display_height)
+    {
+        return false;
+    }
+    if (!valueEql(a.advertised_names, b.advertised_names)) return false;
+    if (!valueEql(a.advertised_functions, b.advertised_functions)) return false;
+    if (!valueEql(a.additional_functions, b.additional_functions)) return false;
+    if (!valueEql(a.selected_dynamic, b.selected_dynamic)) return false;
+    return valueEql(a.registry.tools, b.registry.tools);
+}
+
+fn chatMessagesEql(a: []const types.ChatMessage, b: []const types.ChatMessage) bool {
+    if (a.len != b.len) return false;
+    if (a.ptr == b.ptr) return true;
+    for (a, b) |x, y| {
+        if (!valueEql(x, y)) return false;
+    }
+    return true;
+}
+
+fn jsonEql(a: std.json.Value, b: std.json.Value) bool {
+    if (@intFromEnum(a) != @intFromEnum(b)) return false;
+    return switch (a) {
+        .null => true,
+        .bool => |v| v == b.bool,
+        .integer => |v| v == b.integer,
+        .float => |v| @as(u64, @bitCast(v)) == @as(u64, @bitCast(b.float)),
+        .number_string => |v| std.mem.eql(u8, v, b.number_string),
+        .string => |v| std.mem.eql(u8, v, b.string),
+        .array => |arr| blk: {
+            const other = b.array;
+            if (arr.items.len != other.items.len) break :blk false;
+            for (arr.items, other.items) |x, y| {
+                if (!jsonEql(x, y)) break :blk false;
+            }
+            break :blk true;
+        },
+        .object => |obj| blk: {
+            const other = b.object;
+            if (obj.count() != other.count()) break :blk false;
+            var it = obj.iterator();
+            while (it.next()) |entry| {
+                const other_val = other.get(entry.key_ptr.*) orelse break :blk false;
+                if (!jsonEql(entry.value_ptr.*, other_val)) break :blk false;
+            }
+            break :blk true;
+        },
+    };
+}
+
+fn valueEql(a: anytype, b: @TypeOf(a)) bool {
+    const T = @TypeOf(a);
+    if (T == std.json.Value) return jsonEql(a, b);
+    if (T == model_provider.ProviderId) return providerIdEql(a, b);
+    if (T == types.ToolCall) {
+        inline for (@typeInfo(types.ToolCall).@"struct".fields) |field| {
+            if (comptime std.mem.eql(u8, field.name, "resolved_skill")) continue;
+            if (!valueEql(@field(a, field.name), @field(b, field.name))) return false;
+        }
+        return true;
+    }
+    return switch (@typeInfo(T)) {
+        .pointer => |pointer| switch (pointer.size) {
+            .slice => blk: {
+                if (a.len != b.len) break :blk false;
+                if (a.ptr == b.ptr) break :blk true;
+                if (pointer.child == u8) break :blk std.mem.eql(u8, a, b);
+                for (a, b) |x, y| {
+                    if (!valueEql(x, y)) break :blk false;
+                }
+                break :blk true;
+            },
+            .one => blk: {
+                if (@typeInfo(pointer.child) == .@"fn") break :blk a == b;
+                if (a == b) break :blk true;
+                break :blk valueEql(a.*, b.*);
+            },
+            else => @compileError("Unexpected pointer type in review_scope valueEql"),
+        },
+        .optional => blk: {
+            if (a == null and b == null) break :blk true;
+            if (a == null or b == null) break :blk false;
+            break :blk valueEql(a.?, b.?);
+        },
+        .@"struct" => |info| blk: {
+            inline for (info.fields) |field| {
+                if (!valueEql(@field(a, field.name), @field(b, field.name))) break :blk false;
+            }
+            break :blk true;
+        },
+        .@"union" => blk: {
+            if (@intFromEnum(a) != @intFromEnum(b)) break :blk false;
+            switch (a) {
+                inline else => |av, tag| break :blk valueEql(av, @field(b, @tagName(tag))),
+            }
+        },
+        .array => |array| blk: {
+            if (array.child == u8) break :blk std.mem.eql(u8, &a, &b);
+            for (a, b) |x, y| {
+                if (!valueEql(x, y)) break :blk false;
+            }
+            break :blk true;
+        },
+        else => a == b,
+    };
 }

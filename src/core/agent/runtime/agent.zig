@@ -94,8 +94,53 @@ pub const Agent = struct {
         self.cot_reviews.appendSliceAssumeCapacity(copy);
     }
 
-    pub fn retainReviewScope(self: *Agent, provider: stream_provider.Provider, credential: stream_provider.CredentialLease, session_id: ?[]const u8, data: stream_provider.RequestData) !void {
-        const next = try review_scope.Snapshot.init(std.heap.c_allocator, provider, credential, session_id, data);
+    pub fn retainReviewScope(
+        self: *Agent,
+        provider: stream_provider.Provider,
+        credential: stream_provider.CredentialLease,
+        session_id: ?[]const u8,
+        data: stream_provider.RequestData,
+        fingerprint: ?assembly_fingerprint.AssemblyFingerprint,
+    ) !void {
+        return self.retainReviewScopeWithAllocator(std.heap.c_allocator, provider, credential, session_id, data, fingerprint);
+    }
+
+    fn retainReviewScopeWithAllocator(
+        self: *Agent,
+        backing: Allocator,
+        provider: stream_provider.Provider,
+        credential: stream_provider.CredentialLease,
+        session_id: ?[]const u8,
+        data: stream_provider.RequestData,
+        fingerprint: ?assembly_fingerprint.AssemblyFingerprint,
+    ) !void {
+        var prior: ?review_scope.Snapshot = null;
+        {
+            self.review_scope_lock.lockUncancelable(io_mod.getIo());
+            defer self.review_scope_lock.unlock(io_mod.getIo());
+            if (self.retained_review_scope) |*snapshot| prior = snapshot.retain();
+        }
+        if (prior) |*retained| {
+            if (retained.matchesPrefix(provider, credential, session_id, data, fingerprint)) {
+                if (data.messages.len == retained.data.messages.len) {
+                    retained.deinit();
+                    return;
+                }
+                errdefer retained.deinit();
+                try retained.appendMessages(data.messages[retained.data.messages.len..]);
+                var previous: ?review_scope.Snapshot = null;
+                {
+                    self.review_scope_lock.lockUncancelable(io_mod.getIo());
+                    defer self.review_scope_lock.unlock(io_mod.getIo());
+                    previous = self.retained_review_scope;
+                    self.retained_review_scope = retained.*;
+                }
+                if (previous) |*old| old.deinit();
+                return;
+            }
+            retained.deinit();
+        }
+        const next = try review_scope.Snapshot.initWithFingerprint(backing, provider, credential, session_id, data, fingerprint);
         var previous: ?review_scope.Snapshot = null;
         {
             self.review_scope_lock.lockUncancelable(io_mod.getIo());
@@ -1260,4 +1305,438 @@ test "review_scope Snapshot aliases stored tool preview into copied message cont
     const base = @intFromPtr(copied_content.ptr);
     const ptr = @intFromPtr(copied_preview.ptr);
     try std.testing.expect(ptr >= base and ptr + copied_preview.len <= base + copied_content.len);
+}
+
+const CountingAllocator = struct {
+    child: Allocator,
+    alloc_count: usize = 0,
+    bytes_allocated: usize = 0,
+
+    fn allocator(self: *CountingAllocator) Allocator {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    const vtable: Allocator.VTable = .{
+        .alloc = allocFn,
+        .resize = resizeFn,
+        .remap = remapFn,
+        .free = freeFn,
+    };
+
+    fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        const ptr = self.child.rawAlloc(len, alignment, ret_addr) orelse return null;
+        self.alloc_count += 1;
+        self.bytes_allocated += len;
+        return ptr;
+    }
+
+    fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        if (!self.child.rawResize(memory, alignment, new_len, ret_addr)) return false;
+        if (new_len > memory.len) self.bytes_allocated += new_len - memory.len;
+        return true;
+    }
+
+    fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        const ptr = self.child.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+        if (new_len > memory.len) self.bytes_allocated += new_len - memory.len;
+        return ptr;
+    }
+
+    fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+test "Agent retainReviewScope shares prefix pointers across steps and skips allocation on equal-length retry" {
+    const alloc = std.testing.allocator;
+    var counting: CountingAllocator = .{ .child = alloc };
+    var agent: Agent = .{};
+    defer agent.deinit(alloc);
+
+    const instructions = [_]types.ChatMessage{.{ .role = .system, .content = "system prompt" }};
+    const model_tool_schema = @import("../../tooling/model_tool_schema.zig");
+    const tool_props = [_]model_tool_schema.Property{
+        .{ .name = "path", .description = "File path to read", .json_type = .string },
+    };
+    const advertised_functions = [_]model_tool_schema.FunctionSchema{.{
+        .name = "read_file",
+        .description = "Read a file from disk",
+        .input_schema = .{ .properties = &tool_props, .required = &.{"path"} },
+    }};
+    const tools: stream_provider.ToolSelection = .{
+        .advertised_names = &.{"read_file"},
+        .advertised_functions = &advertised_functions,
+    };
+    const cred: stream_provider.CredentialLease = .{ .direct = .{ .secret_bytes = "secret", .source = .configured } };
+
+    const step1_msgs = [_]types.ChatMessage{.{ .role = .user, .content = "step 1 user" }};
+    const step1_data: stream_provider.RequestData = .{
+        .model = "test-model",
+        .instructions = &instructions,
+        .messages = &step1_msgs,
+        .tools = tools,
+        .tool_choice = .auto,
+        .provider_options = .{},
+    };
+    const fp1 = try assembly_fingerprint.compute(alloc, step1_data);
+    try agent.retainReviewScopeWithAllocator(counting.allocator(), stream_provider.unavailable_provider, cred, "session-1", step1_data, fp1);
+
+    var snap1 = (try agent.review_snapshot()).?;
+    defer snap1.deinit();
+    try std.testing.expectEqual(@as(usize, 1), snap1.data.messages.len);
+
+    // Retry with identical message count must perform zero allocations.
+    const allocs_before_retry = counting.alloc_count;
+    const bytes_before_retry = counting.bytes_allocated;
+    try agent.retainReviewScopeWithAllocator(counting.allocator(), stream_provider.unavailable_provider, cred, "session-1", step1_data, fp1);
+    try std.testing.expectEqual(allocs_before_retry, counting.alloc_count);
+    try std.testing.expectEqual(bytes_before_retry, counting.bytes_allocated);
+
+    // Step 2 appends two messages: instructions, tool schemas, and step 1 message content pointers are shared.
+    const step2_msgs = [_]types.ChatMessage{
+        .{ .role = .user, .content = "step 1 user" },
+        .{ .role = .assistant, .content = "step 1 reply" },
+        .{ .role = .user, .content = "step 2 user" },
+    };
+    const step2_data: stream_provider.RequestData = .{
+        .model = "test-model",
+        .instructions = &instructions,
+        .messages = &step2_msgs,
+        .tools = tools,
+        .tool_choice = .auto,
+        .provider_options = .{},
+    };
+    const fp2 = try assembly_fingerprint.compute(alloc, step2_data);
+    try agent.retainReviewScopeWithAllocator(counting.allocator(), stream_provider.unavailable_provider, cred, "session-1", step2_data, fp2);
+
+    var snap2 = (try agent.review_snapshot()).?;
+    defer snap2.deinit();
+    try std.testing.expectEqual(@as(usize, 3), snap2.data.messages.len);
+    try std.testing.expectEqual(snap1.data.instructions.ptr, snap2.data.instructions.ptr);
+    try std.testing.expectEqual(snap1.data.tools.advertised_functions.ptr, snap2.data.tools.advertised_functions.ptr);
+    try std.testing.expectEqual(snap1.data.messages[0].content.?.ptr, snap2.data.messages[0].content.?.ptr);
+    try std.testing.expectEqualStrings("step 1 reply", snap2.data.messages[1].content.?);
+    try std.testing.expectEqualStrings("step 2 user", snap2.data.messages[2].content.?);
+
+    // Sibling handle snap1 remains completely intact with its original length.
+    try std.testing.expectEqual(@as(usize, 1), snap1.data.messages.len);
+    try std.testing.expectEqualStrings("step 1 user", snap1.data.messages[0].content.?);
+
+    // Clear retained scope while sibling handles are still alive; handles stay valid until deinit.
+    agent.clearReviewScope();
+    try std.testing.expectEqualStrings("step 1 user", snap1.data.messages[0].content.?);
+    try std.testing.expectEqualStrings("step 2 user", snap2.data.messages[2].content.?);
+}
+
+test "Agent retainReviewScope falls back to fresh Snapshot on prefix or config changes" {
+    const alloc = std.testing.allocator;
+    var agent: Agent = .{};
+    defer agent.deinit(alloc);
+
+    const instructions_a = [_]types.ChatMessage{.{ .role = .system, .content = "system A" }};
+    const instructions_b = [_]types.ChatMessage{.{ .role = .system, .content = "system B" }};
+    const tools_a: stream_provider.ToolSelection = .{
+        .advertised_names = &.{"read_file"},
+        .advertised_functions = &.{.{ .name = "read_file", .description = "Read file v1" }},
+    };
+    const tools_b: stream_provider.ToolSelection = .{
+        .advertised_names = &.{"read_file"},
+        .advertised_functions = &.{.{ .name = "read_file", .description = "Read file v2" }},
+    };
+    const cred_a: stream_provider.CredentialLease = .{ .direct = .{ .secret_bytes = "secret-a", .source = .configured } };
+    const cred_b: stream_provider.CredentialLease = .{ .direct = .{ .secret_bytes = "secret-b", .source = .configured } };
+
+    const base_msgs = [_]types.ChatMessage{
+        .{ .role = .user, .content = "original question" },
+        .{ .role = .tool, .tool_call_id = "call-1", .tool_name = "read_file", .content = "full file output" },
+    };
+    const base_data: stream_provider.RequestData = .{
+        .model = "model-a",
+        .instructions = &instructions_a,
+        .messages = &base_msgs,
+        .tools = tools_a,
+        .tool_choice = .auto,
+        .provider_options = .{},
+    };
+    const base_fp = try assembly_fingerprint.compute(alloc, base_data);
+
+    try agent.retainReviewScopeWithAllocator(alloc, stream_provider.unavailable_provider, cred_a, "sess-1", base_data, base_fp);
+    var baseline = (try agent.review_snapshot()).?;
+    defer baseline.deinit();
+
+    // 1. Read supersession rewrites an earlier tool message in place without shrinking length.
+    const superseded_msgs = [_]types.ChatMessage{
+        .{ .role = .user, .content = "original question" },
+        .{ .role = .tool, .tool_call_id = "call-1", .tool_name = "read_file", .content = "[superseded]" },
+        .{ .role = .user, .content = "next step" },
+    };
+    var superseded_data = base_data;
+    superseded_data.messages = &superseded_msgs;
+    try agent.retainReviewScopeWithAllocator(alloc, stream_provider.unavailable_provider, cred_a, "sess-1", superseded_data, base_fp);
+    {
+        var after = (try agent.review_snapshot()).?;
+        defer after.deinit();
+        try std.testing.expect(after.data.instructions.ptr != baseline.data.instructions.ptr);
+        try std.testing.expectEqualStrings("[superseded]", after.data.messages[1].content.?);
+        // Baseline sibling handle still sees the original un-superseded output.
+        try std.testing.expectEqualStrings("full file output", baseline.data.messages[1].content.?);
+    }
+
+    // 2. Compaction shrinks message count.
+    try agent.retainReviewScopeWithAllocator(alloc, stream_provider.unavailable_provider, cred_a, "sess-1", base_data, base_fp);
+    const compacted_msgs = [_]types.ChatMessage{.{ .role = .user, .content = "compacted summary" }};
+    var compacted_data = base_data;
+    compacted_data.messages = &compacted_msgs;
+    var before_compact = (try agent.review_snapshot()).?;
+    defer before_compact.deinit();
+    try agent.retainReviewScopeWithAllocator(alloc, stream_provider.unavailable_provider, cred_a, "sess-1", compacted_data, base_fp);
+    {
+        var after = (try agent.review_snapshot()).?;
+        defer after.deinit();
+        try std.testing.expect(after.data.instructions.ptr != before_compact.data.instructions.ptr);
+        try std.testing.expectEqual(@as(usize, 1), after.data.messages.len);
+        try std.testing.expectEqualStrings("compacted summary", after.data.messages[0].content.?);
+    }
+
+    // 3. Model switch invalidates reuse.
+    try agent.retainReviewScopeWithAllocator(alloc, stream_provider.unavailable_provider, cred_a, "sess-1", base_data, base_fp);
+    var before_model = (try agent.review_snapshot()).?;
+    defer before_model.deinit();
+    var model_b_data = base_data;
+    model_b_data.model = "model-b";
+    try agent.retainReviewScopeWithAllocator(alloc, stream_provider.unavailable_provider, cred_a, "sess-1", model_b_data, base_fp);
+    {
+        var after = (try agent.review_snapshot()).?;
+        defer after.deinit();
+        try std.testing.expect(after.data.instructions.ptr != before_model.data.instructions.ptr);
+        try std.testing.expectEqualStrings("model-b", after.data.model);
+    }
+
+    // 4. Credential change invalidates reuse.
+    try agent.retainReviewScopeWithAllocator(alloc, stream_provider.unavailable_provider, cred_a, "sess-1", base_data, base_fp);
+    var before_cred = (try agent.review_snapshot()).?;
+    defer before_cred.deinit();
+    try agent.retainReviewScopeWithAllocator(alloc, stream_provider.unavailable_provider, cred_b, "sess-1", base_data, base_fp);
+    {
+        var after = (try agent.review_snapshot()).?;
+        defer after.deinit();
+        try std.testing.expect(after.data.instructions.ptr != before_cred.data.instructions.ptr);
+        try std.testing.expectEqualStrings("secret-b", after.credential.direct.secret_bytes);
+    }
+
+    // 5. Instruction change invalidates reuse (with fingerprint and without fingerprint).
+    try agent.retainReviewScopeWithAllocator(alloc, stream_provider.unavailable_provider, cred_a, "sess-1", base_data, base_fp);
+    var before_inst = (try agent.review_snapshot()).?;
+    defer before_inst.deinit();
+    var inst_b_data = base_data;
+    inst_b_data.instructions = &instructions_b;
+    const inst_b_fp = try assembly_fingerprint.compute(alloc, inst_b_data);
+    try agent.retainReviewScopeWithAllocator(alloc, stream_provider.unavailable_provider, cred_a, "sess-1", inst_b_data, inst_b_fp);
+    {
+        var after = (try agent.review_snapshot()).?;
+        defer after.deinit();
+        try std.testing.expect(after.data.instructions.ptr != before_inst.data.instructions.ptr);
+        try std.testing.expectEqualStrings("system B", after.data.instructions[0].content.?);
+    }
+
+    // 6. Tool schema change invalidates reuse (both with fingerprint and with null structural comparison).
+    try agent.retainReviewScopeWithAllocator(alloc, stream_provider.unavailable_provider, cred_a, "sess-1", base_data, null);
+    var before_tools = (try agent.review_snapshot()).?;
+    defer before_tools.deinit();
+    var tools_b_data = base_data;
+    tools_b_data.tools = tools_b;
+    try agent.retainReviewScopeWithAllocator(alloc, stream_provider.unavailable_provider, cred_a, "sess-1", tools_b_data, null);
+    {
+        var after = (try agent.review_snapshot()).?;
+        defer after.deinit();
+        try std.testing.expect(after.data.tools.advertised_functions.ptr != before_tools.data.tools.advertised_functions.ptr);
+        try std.testing.expectEqualStrings("Read file v2", after.data.tools.advertised_functions[0].description);
+    }
+
+    // 7. Provider name, session_id, and request option changes invalidate reuse.
+    var alt_provider = stream_provider.unavailable_provider;
+    alt_provider.name = "other-provider";
+    try agent.retainReviewScopeWithAllocator(alloc, stream_provider.unavailable_provider, cred_a, "sess-1", base_data, base_fp);
+    var before_provider = (try agent.review_snapshot()).?;
+    defer before_provider.deinit();
+    try agent.retainReviewScopeWithAllocator(alloc, alt_provider, cred_a, "sess-1", base_data, base_fp);
+    {
+        var after = (try agent.review_snapshot()).?;
+        defer after.deinit();
+        try std.testing.expect(after.data.instructions.ptr != before_provider.data.instructions.ptr);
+        try std.testing.expectEqualStrings("other-provider", after.provider.name);
+    }
+
+    try agent.retainReviewScopeWithAllocator(alloc, stream_provider.unavailable_provider, cred_a, "sess-1", base_data, base_fp);
+    var before_session = (try agent.review_snapshot()).?;
+    defer before_session.deinit();
+    try agent.retainReviewScopeWithAllocator(alloc, stream_provider.unavailable_provider, cred_a, "sess-2", base_data, base_fp);
+    {
+        var after = (try agent.review_snapshot()).?;
+        defer after.deinit();
+        try std.testing.expect(after.data.instructions.ptr != before_session.data.instructions.ptr);
+        try std.testing.expectEqualStrings("sess-2", after.session_id.?);
+    }
+
+    try agent.retainReviewScopeWithAllocator(alloc, stream_provider.unavailable_provider, cred_a, "sess-1", base_data, base_fp);
+    var before_opts = (try agent.review_snapshot()).?;
+    defer before_opts.deinit();
+    var opts_data = base_data;
+    opts_data.provider_options.fast = true;
+    try agent.retainReviewScopeWithAllocator(alloc, stream_provider.unavailable_provider, cred_a, "sess-1", opts_data, base_fp);
+    {
+        var after = (try agent.review_snapshot()).?;
+        defer after.deinit();
+        try std.testing.expect(after.data.instructions.ptr != before_opts.data.instructions.ptr);
+        try std.testing.expect(after.data.provider_options.fast);
+    }
+
+    // 8. When tool_choice == .none, assembly_fingerprint omits tools, so structural tool check still invalidates.
+    var none_tools_a = base_data;
+    none_tools_a.tool_choice = .none;
+    const none_fp = try assembly_fingerprint.compute(alloc, none_tools_a);
+    try agent.retainReviewScopeWithAllocator(alloc, stream_provider.unavailable_provider, cred_a, "sess-1", none_tools_a, none_fp);
+    var before_none_tools = (try agent.review_snapshot()).?;
+    defer before_none_tools.deinit();
+    var none_tools_b = none_tools_a;
+    none_tools_b.tools = tools_b;
+    const none_fp_b = try assembly_fingerprint.compute(alloc, none_tools_b);
+    try std.testing.expect(none_fp.eql(none_fp_b));
+    try agent.retainReviewScopeWithAllocator(alloc, stream_provider.unavailable_provider, cred_a, "sess-1", none_tools_b, none_fp_b);
+    {
+        var after = (try agent.review_snapshot()).?;
+        defer after.deinit();
+        try std.testing.expect(after.data.tools.advertised_functions.ptr != before_none_tools.data.tools.advertised_functions.ptr);
+        try std.testing.expectEqualStrings("Read file v2", after.data.tools.advertised_functions[0].description);
+    }
+}
+
+test "Agent retainReviewScope reduces 50-step allocations from quadratic to linear suffix copies" {
+    const alloc = std.testing.allocator;
+    const model_tool_schema = @import("../../tooling/model_tool_schema.zig");
+
+    // Build realistic system instructions (~4 KiB) and 16 tool schemas.
+    var setup_arena = std.heap.ArenaAllocator.init(alloc);
+    defer setup_arena.deinit();
+    const setup = setup_arena.allocator();
+
+    const sys_buf = try setup.alloc(u8, 16 * 1024);
+    @memset(sys_buf, 's');
+    const instructions = [_]types.ChatMessage{.{ .role = .system, .content = sys_buf }};
+
+    const tool_count = 16;
+    const advertised_names = try setup.alloc([]const u8, tool_count);
+    const advertised_functions = try setup.alloc(model_tool_schema.FunctionSchema, tool_count);
+    for (0..tool_count) |i| {
+        const name = try std.fmt.allocPrint(setup, "tool_{d}", .{i});
+        const desc = try std.fmt.allocPrint(setup, "Realistic tool {d} description with detailed parameter guidance for model tool selection.", .{i});
+        const props = try setup.alloc(model_tool_schema.Property, 4);
+        for (0..4) |p| {
+            props[p] = .{
+                .name = try std.fmt.allocPrint(setup, "param_{d}", .{p}),
+                .description = "Parameter description explaining format, constraints, and examples.",
+                .json_type = .string,
+            };
+        }
+        advertised_names[i] = name;
+        advertised_functions[i] = .{
+            .name = name,
+            .description = desc,
+            .input_schema = .{
+                .properties = props,
+                .required = &.{"param_0"},
+            },
+        };
+    }
+    const tools: stream_provider.ToolSelection = .{
+        .advertised_names = advertised_names,
+        .advertised_functions = advertised_functions,
+    };
+
+    const steps = 50;
+    const total_messages = steps * 2;
+    const all_messages = try setup.alloc(types.ChatMessage, total_messages);
+    for (0..steps) |step| {
+        const assistant_payload = try setup.alloc(u8, 512);
+        @memset(assistant_payload, 'a');
+        const tool_payload = try setup.alloc(u8, 8 * 1024);
+        @memset(tool_payload, 't');
+        all_messages[step * 2] = .{ .role = .assistant, .content = assistant_payload };
+        all_messages[step * 2 + 1] = .{
+            .role = .tool,
+            .tool_call_id = try std.fmt.allocPrint(setup, "call_{d}", .{step}),
+            .tool_name = "tool_0",
+            .content = tool_payload,
+        };
+    }
+
+    const cred: stream_provider.CredentialLease = .{ .direct = .{ .secret_bytes = "test-secret", .source = .configured } };
+    const sample_data: stream_provider.RequestData = .{
+        .model = "test-model",
+        .instructions = &instructions,
+        .messages = all_messages[0..2],
+        .tools = tools,
+        .tool_choice = .auto,
+        .provider_options = .{},
+    };
+    const fp = try assembly_fingerprint.compute(setup, sample_data);
+
+    // Baseline: full Snapshot.init on every step (previous behavior).
+    var baseline_counting: CountingAllocator = .{ .child = alloc };
+    var baseline_prev: ?review_scope.Snapshot = null;
+    defer if (baseline_prev) |*snap| snap.deinit();
+    for (1..steps + 1) |step| {
+        var data = sample_data;
+        data.messages = all_messages[0 .. step * 2];
+        const next = try review_scope.Snapshot.initWithFingerprint(
+            baseline_counting.allocator(),
+            stream_provider.unavailable_provider,
+            cred,
+            "session-bench",
+            data,
+            fp,
+        );
+        if (baseline_prev) |*old| old.deinit();
+        baseline_prev = next;
+    }
+
+    // Incremental: Agent.retainReviewScopeWithAllocator reuses prior snapshot via appendMessages.
+    var incremental_counting: CountingAllocator = .{ .child = alloc };
+    var agent: Agent = .{};
+    defer agent.deinit(alloc);
+    var first_instructions_ptr: ?[*]const types.ChatMessage = null;
+    var first_tools_ptr: ?[*]const model_tool_schema.FunctionSchema = null;
+
+    for (1..steps + 1) |step| {
+        var data = sample_data;
+        data.messages = all_messages[0 .. step * 2];
+        try agent.retainReviewScopeWithAllocator(
+            incremental_counting.allocator(),
+            stream_provider.unavailable_provider,
+            cred,
+            "session-bench",
+            data,
+            fp,
+        );
+        var snap = (try agent.review_snapshot()).?;
+        defer snap.deinit();
+        if (first_instructions_ptr == null) {
+            first_instructions_ptr = snap.data.instructions.ptr;
+            first_tools_ptr = snap.data.tools.advertised_functions.ptr;
+        } else {
+            // Instructions and tool schemas are copied only once across all 50 steps.
+            try std.testing.expectEqual(first_instructions_ptr.?, snap.data.instructions.ptr);
+            try std.testing.expectEqual(first_tools_ptr.?, snap.data.tools.advertised_functions.ptr);
+        }
+    }
+
+    var final_snap = (try agent.review_snapshot()).?;
+    defer final_snap.deinit();
+    try std.testing.expectEqual(total_messages, final_snap.data.messages.len);
+    // Incremental suffix copies must allocate dramatically fewer bytes than quadratic full-history copies.
+    try std.testing.expect(incremental_counting.bytes_allocated * 5 < baseline_counting.bytes_allocated);
 }
