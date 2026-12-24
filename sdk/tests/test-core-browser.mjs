@@ -201,6 +201,118 @@ try {
     expect(result.state === "unsupported", `unexpected state ${result.state}`);
   });
 
+  {
+    const { targetId } = await command("Target.createTarget", { url: "about:blank" });
+    const { sessionId } = await command("Target.attachToTarget", { targetId, flatten: true });
+    try {
+      await command("Runtime.enable", {}, sessionId);
+      await command("Page.enable", {}, sessionId);
+      await command("Emulation.setDeviceMetricsOverride", {
+        width: 320,
+        height: 568,
+        deviceScaleFactor: 1,
+        mobile: false,
+      }, sessionId);
+      await command("Page.navigate", { url: `http://127.0.0.1:${port}/sdk/index.html?force-unsupported=1` }, sessionId);
+      await waitFor("window.__reirinCoreTest && window.__reirinCoreTest.state === 'unsupported'", sessionId);
+
+      const layout = await command("Runtime.evaluate", {
+        expression: `(() => {
+          for (const el of document.querySelectorAll('#controls input, #controls select, form input, form button')) {
+            el.disabled = false;
+          }
+          const mode = document.querySelector('#mode');
+          if (!mode.options.length) {
+            const opt = document.createElement('option');
+            opt.value = 'code';
+            opt.textContent = 'Code (default)';
+            mode.append(opt);
+          }
+          const row = document.createElement('section');
+          row.className = 'row event';
+          row.innerHTML = '<time class="time">+0.100s</time><div class="kind">update.test</div><details><summary>details summary</summary><pre>{"ok":true}</pre></details>';
+          document.querySelector('#timeline').append(row);
+
+          const controls = document.querySelector('#controls');
+          const form = document.querySelector('form');
+          const rootStyle = getComputedStyle(document.documentElement);
+          const inputStyle = getComputedStyle(document.querySelector('#model'));
+          return {
+            docScrollWidth: document.documentElement.scrollWidth,
+            controlsOverflow: controls.scrollWidth - controls.clientWidth,
+            formOverflow: form.scrollWidth - form.clientWidth,
+            mutedToken: rootStyle.getPropertyValue('--muted').trim(),
+            controlBorderColor: inputStyle.borderTopColor,
+          };
+        })()`,
+        returnByValue: true,
+      }, sessionId);
+      if (layout.exceptionDetails) throw new Error(layout.exceptionDetails.text);
+      const metrics = layout.result.value;
+      expect(metrics.docScrollWidth <= 320, `expected document scrollWidth <= 320, got ${metrics.docScrollWidth}`);
+      expect(metrics.controlsOverflow <= 0, `expected #controls overflow <= 0, got ${metrics.controlsOverflow}`);
+      expect(metrics.formOverflow <= 0, `expected form overflow <= 0, got ${metrics.formOverflow}`);
+      expect(metrics.mutedToken === "#8a8a8a", `unexpected --muted token ${metrics.mutedToken}`);
+      expect(metrics.controlBorderColor === "rgb(102, 102, 102)", `unexpected control border color ${metrics.controlBorderColor}`);
+
+      await command("Page.bringToFront", {}, sessionId);
+      await command("Emulation.setFocusEmulationEnabled", { enabled: true }, sessionId);
+
+      const seen = new Set();
+      for (let i = 0; i < 10; i++) {
+        await command("Input.dispatchKeyEvent", {
+          type: "rawKeyDown",
+          key: "Tab",
+          code: "Tab",
+          windowsVirtualKeyCode: 9,
+        }, sessionId);
+        await command("Input.dispatchKeyEvent", {
+          type: "keyUp",
+          key: "Tab",
+          code: "Tab",
+          windowsVirtualKeyCode: 9,
+        }, sessionId);
+        const focused = await command("Runtime.evaluate", {
+          expression: `(() => {
+            const el = document.activeElement;
+            if (!el || el === document.body) return null;
+            const style = getComputedStyle(el);
+            return {
+              tag: el.tagName.toLowerCase(),
+              focusVisible: el.matches(':focus-visible'),
+              outlineStyle: style.outlineStyle,
+              outlineWidth: style.outlineWidth,
+              outlineColor: style.outlineColor,
+              outlineOffset: style.outlineOffset,
+              borderTopColor: style.borderTopColor,
+            };
+          })()`,
+          returnByValue: true,
+        }, sessionId);
+        if (focused.exceptionDetails) throw new Error(focused.exceptionDetails.text);
+        const info = focused.result.value;
+        if (!info) continue;
+        if (["input", "select", "button", "summary"].includes(info.tag)) {
+          expect(info.focusVisible, `expected :focus-visible on ${info.tag}`);
+          expect(info.outlineStyle === "solid", `expected solid outline on ${info.tag}, got ${info.outlineStyle}`);
+          expect(info.outlineWidth === "2px", `expected 2px outline on ${info.tag}, got ${info.outlineWidth}`);
+          expect(info.outlineColor === "rgb(242, 242, 242)", `expected high-contrast outline color on ${info.tag}, got ${info.outlineColor}`);
+          expect(info.outlineOffset === "2px", `expected 2px outline-offset on ${info.tag}, got ${info.outlineOffset}`);
+          if (info.tag !== "summary") {
+            expect(info.borderTopColor === "rgb(242, 242, 242)", `expected focused border color on ${info.tag}, got ${info.borderTopColor}`);
+          }
+          seen.add(info.tag);
+        }
+      }
+      for (const tag of ["input", "select", "button", "summary"]) {
+        expect(seen.has(tag), `Tab navigation did not reach ${tag}`);
+      }
+      console.log("browser core reflow and focus passed");
+    } finally {
+      await command("Target.closeTarget", { targetId });
+    }
+  }
+
   const { targetId } = await command("Target.createTarget", { url: "about:blank" });
   const { sessionId } = await command("Target.attachToTarget", { targetId, flatten: true });
   try {
