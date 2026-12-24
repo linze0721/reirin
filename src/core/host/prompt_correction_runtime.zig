@@ -730,6 +730,7 @@ const TraceCapture = struct {
     }
 
     fn read(self: *const TraceCapture, alloc: Allocator) ![]u8 {
+        telemetry.flush();
         return test_env.readAbsoluteFile(alloc, self.path, 1024 * 1024);
     }
 

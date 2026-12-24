@@ -997,6 +997,7 @@ test "hook telemetry retains invocation trace context" {
     invocation.telemetry_ctx = .{ .trace_id = @splat(1), .span_id = @splat(2), .turn_id = 8, .step_id = 9, .subagent_id = 10 };
     runtime.freeze().runPostTurnEnd(.{ .invocation = invocation, .outcome = .completed });
 
+    telemetry.flush();
     var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), log_path, .{});
     defer file.close(io_mod.getIo());
     const records = try io_mod.readFileToEnd(alloc, &file, 64 * 1024);

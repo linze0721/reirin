@@ -3158,6 +3158,7 @@ const TestTelemetry = struct {
     }
 
     fn read(self: TestTelemetry, alloc: Allocator) ![]u8 {
+        telemetry.flush();
         return test_env.readAbsoluteFile(alloc, self.path, 1024 * 1024);
     }
 };
@@ -3365,6 +3366,7 @@ test "tool_prepare spans cover sequential parallel and code-action roots" {
         job.permission_mode = if (mode == .parallel) .full_access else .ask;
         try support.runFakePrompt(&gateway, &fake_deps, config, job);
         try std.testing.expectEqual(@as(usize, 3), execution.calls.load(.monotonic));
+        telemetry.flush();
         const text = try test_env.readAbsoluteFile(alloc, path, 64 * 1024);
         defer alloc.free(text);
         var lines = std.mem.tokenizeScalar(u8, text, '\n');
@@ -3567,6 +3569,7 @@ fn writeLargeTestFile(dir: std.Io.Dir, path: []const u8, prefix: []const u8, fil
 }
 
 fn readTraceFileForTest(alloc: Allocator, trace_path: []const u8) ![]u8 {
+    telemetry.flush();
     var file = try std.Io.Dir.openFileAbsolute(std.testing.io, trace_path, .{});
     defer file.close(io_mod.getIo());
     var read_buf: [1024]u8 = undefined;

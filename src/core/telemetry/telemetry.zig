@@ -49,6 +49,7 @@ pub const setEphemeral = consent.setEphemeral;
 pub const setLogPath = sink.setLogPath;
 pub const logPathOverride = sink.logPathOverride;
 pub const currentPath = sink.currentPath;
+pub const flush = sink.flush;
 pub const max_path_bytes = sink.max_path_bytes;
 /// Whether a nonempty `--telemetry-log` destination was supplied.
 pub const hasDebugLogPath = sink.hasDebugLogPath;
@@ -76,6 +77,7 @@ pub fn overrideDebugForTest(options: DebugOptions) DebugOverride {
 }
 pub const panicHandler = @import("crash.zig").panicHandler;
 pub fn shutdown() void {
+    sink.shutdown();
     metrics.flush();
     metrics.deinit();
 }
@@ -297,6 +299,7 @@ test "telemetry ephemeral recording and resource encoding create no local state"
     setEphemeral(false);
     setLogPath(path);
     log(.info, "saved", .{}, "saved mirror", .{});
+    flush();
     const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, allocator, .limited(4096));
     try std.testing.expect(std.mem.find(u8, bytes, "saved mirror") != null);
     try std.testing.expect(std.mem.find(u8, bytes, "must remain in memory") == null);
@@ -325,6 +328,7 @@ test "telemetry ephemeral runs honor explicit process log paths in priority orde
     log(.info, "explicit", .{}, "process path override", .{});
     var operation = startSpan("explicit span", .{}, .internal);
     operation.end();
+    flush();
     const override_bytes = try home.home.tmp.dir.readFileAlloc(std.testing.io, "explicit-override.jsonl", allocator, .limited(4096));
     try std.testing.expect(std.mem.find(u8, override_bytes, "process path override") != null);
     try std.testing.expect(std.mem.find(u8, override_bytes, "explicit span") != null);
@@ -332,6 +336,7 @@ test "telemetry ephemeral runs honor explicit process log paths in priority orde
 
     setLogPath("");
     event(.info, "explicit", "override", .{}, "debug flag path", .{});
+    flush();
     const flag_bytes = try home.home.tmp.dir.readFileAlloc(std.testing.io, "explicit-flag.jsonl", allocator, .limited(4096));
     try std.testing.expect(std.mem.find(u8, flag_bytes, "debug flag path") != null);
     _ = try resource(allocator, .{});
@@ -563,6 +568,7 @@ test "telemetry concurrent sessions isolate spans logs resources and local paths
     first.join();
     first_joined = true;
     second.join();
+    flush();
     for (runs) |run| {
         if (run.failure) |err| return err;
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

@@ -803,6 +803,7 @@ fn contentWithPrefix(alloc: Allocator, len: usize, prefix: []const u8) ![]u8 {
 }
 
 fn readTelemetry(alloc: Allocator, log_path: []const u8) ![]u8 {
+    telemetry.flush();
     const bytes = try test_env.readAbsoluteFile(alloc, log_path, 16 * 1024);
     errdefer alloc.free(bytes);
     var lines = std.mem.tokenizeScalar(u8, bytes, '\n');

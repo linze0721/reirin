@@ -2002,6 +2002,7 @@ fn finalToolIdentity(value: ?std.json.Value) types.FinalToolIdentity {
 }
 
 fn readTraceFileForTest(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
+    telemetry.flush();
     var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), path, .{});
     defer file.close(io_mod.getIo());
     return io_mod.readFileToEnd(alloc, &file, 65536);
