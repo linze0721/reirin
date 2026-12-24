@@ -1502,21 +1502,28 @@ pub const McpRuntime = struct {
             .cancel_requested = cancel,
             .server_timeout = null,
             .phase = .all,
-            .refresh_catalogs = true,
+            .mode = .reload_catalogs,
         };
         batch.runAndJoin();
         if (cancel.load(.acquire)) return error.Cancelled;
     }
 
     const DiscoveryBatch = struct {
+        const Mode = enum {
+            connect,
+            reload_catalogs,
+            refresh_tools,
+        };
+
         runtime: *McpRuntime,
         servers: []const *McpServer,
         used_tool_names: *tool_names.Registry,
-        cancel_requested: *std.atomic.Value(bool),
-        server_timeout: ?std.Io.Duration,
-        phase: startup_admission.Phase,
+        cancel_requested: ?*std.atomic.Value(bool) = null,
+        server_timeout: ?std.Io.Duration = null,
+        phase: startup_admission.Phase = .all,
         telemetry_ctx: telemetry.Context = .{},
-        refresh_catalogs: bool = false,
+        mode: Mode = .connect,
+        access: tool_mcp_runtime.Access = .unrestricted,
         next_index: std.atomic.Value(usize) = .init(0),
 
         fn runAndJoin(batch: *@This()) void {
@@ -1537,19 +1544,45 @@ pub const McpRuntime = struct {
             batch.run();
         }
 
+        fn isCancelled(batch: *const @This()) bool {
+            const cancel = batch.cancel_requested orelse return false;
+            return cancel.load(.acquire);
+        }
+
         fn run(batch: *@This()) void {
             const self = batch.runtime;
             while (true) {
+                if (batch.isCancelled()) return;
                 const index = batch.next_index.fetchAdd(1, .monotonic);
                 if (index >= batch.servers.len) return;
                 const server = batch.servers[index];
-                if (batch.cancel_requested.load(.acquire)) return;
-                if (batch.refresh_catalogs) {
-                    defer server.reload_pending.store(false, .release);
-                    self.catalogRefresh(.{}).reload(server, batch.cancel_requested) catch |err| {
-                        telemetry.log(.err, "mcp", .{}, "catalog reload failed server={s} err={s}", .{ server.config.name, @errorName(err) });
-                    };
-                    continue;
+                if (batch.isCancelled()) return;
+                switch (batch.mode) {
+                    .reload_catalogs => {
+                        defer server.reload_pending.store(false, .release);
+                        self.catalogRefresh(.{}).reload(server, batch.cancel_requested.?) catch |err| {
+                            telemetry.log(.err, "mcp", .{}, "catalog reload failed server={s} err={s}", .{ server.config.name, @errorName(err) });
+                        };
+                        continue;
+                    },
+                    .refresh_tools => {
+                        _ = self.catalogRefresh(batch.telemetry_ctx).refresh(
+                            server,
+                            null,
+                            batch.cancel_requested,
+                            batch.access,
+                        ) catch |err| {
+                            telemetry.log(
+                                .err,
+                                "mcp",
+                                batch.telemetry_ctx,
+                                "tool cache refresh check failed server={s} err={s}",
+                                .{ server.config.name, @errorName(err) },
+                            );
+                        };
+                        continue;
+                    },
+                    .connect => {},
                 }
                 if (server.startup_state.load(.acquire) == .complete) continue;
                 switch (startup_admission.decide(
@@ -1578,11 +1611,11 @@ pub const McpRuntime = struct {
                     self,
                     server,
                     batch.used_tool_names,
-                    batch.cancel_requested,
+                    batch.cancel_requested.?,
                     batch.server_timeout,
                     batch.telemetry_ctx,
                 ) catch |err| {
-                    if (batch.cancel_requested.load(.acquire)) return;
+                    if (batch.isCancelled()) return;
                     telemetry.log(
                         .err,
                         "mcp",
@@ -1744,6 +1777,36 @@ pub const McpRuntime = struct {
             return;
         };
         defer self.releaseServers(server_handles);
+        if (server_handles.len == 0) return;
+
+        var eligible: std.ArrayList(*McpServer) = .empty;
+        defer eligible.deinit(self.alloc);
+        eligible.ensureTotalCapacity(self.alloc, server_handles.len) catch {
+            for (server_handles) |server| {
+                if (cancel_flag) |cancel| if (cancel.load(.acquire)) return;
+                if (server_filter) |name| {
+                    if (!std.mem.eql(u8, server.config.name, name)) continue;
+                }
+                if (!access.allows(.{ .tool_server = server.config.name })) {
+                    continue;
+                }
+                _ = self.catalogRefresh(telemetry_ctx).refresh(
+                    server,
+                    null,
+                    cancel_flag,
+                    access.access,
+                ) catch |err| {
+                    telemetry.log(
+                        .err,
+                        "mcp",
+                        telemetry_ctx,
+                        "tool cache refresh check failed server={s} err={s}",
+                        .{ server.config.name, @errorName(err) },
+                    );
+                };
+            }
+            return;
+        };
         for (server_handles) |server| {
             if (server_filter) |name| {
                 if (!std.mem.eql(u8, server.config.name, name)) continue;
@@ -1751,21 +1814,20 @@ pub const McpRuntime = struct {
             if (!access.allows(.{ .tool_server = server.config.name })) {
                 continue;
             }
-            _ = self.catalogRefresh(telemetry_ctx).refresh(
-                server,
-                null,
-                cancel_flag,
-                access.access,
-            ) catch |err| {
-                telemetry.log(
-                    .err,
-                    "mcp",
-                    telemetry_ctx,
-                    "tool cache refresh check failed server={s} err={s}",
-                    .{ server.config.name, @errorName(err) },
-                );
-            };
+            eligible.appendAssumeCapacity(server);
         }
+        if (eligible.items.len == 0) return;
+
+        var batch = DiscoveryBatch{
+            .runtime = self,
+            .servers = eligible.items,
+            .used_tool_names = &self.tool_aliases,
+            .cancel_requested = cancel_flag,
+            .telemetry_ctx = telemetry_ctx,
+            .mode = .refresh_tools,
+            .access = access.access,
+        };
+        batch.runAndJoin();
     }
 
     fn refreshToolCatalogForName(
@@ -6994,4 +7056,202 @@ test "MCP feature operations reject foreign runtime authority before resolving l
     } };
     try expectFeatureOperationsFail(&other, "missing", access, error.McpAuthorityChanged);
     try std.testing.expectEqual(@as(usize, 0), provider.calls);
+}
+
+test "searchToolsPrepared refreshes stale servers concurrently with deterministic order and error isolation" {
+    try test_tier.requireSlow();
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return test_tier.skip(.platform_unsupported, "requires a POSIX shell fixture");
+    test_config.setForTest(&.{ .mcp_protocol_version = modern_protocol_version });
+    defer test_config.restoreForTest();
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const barrier_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(barrier_dir);
+
+    const healthy_names = [_][]const u8{ "alpha", "beta", "gamma" };
+    const broken_script =
+        \\n=0
+        \\while IFS= read -r line; do
+        \\  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+        \\  case "$line" in
+        \\    *'"method":"server/discover"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{"tools":{}}}}\n' "$id" ;;
+        \\    *'"method":"tools/list"'*)
+        \\      n=$((n + 1))
+        \\      if [ "$n" -eq 1 ]; then
+        \\        printf '{"jsonrpc":"2.0","id":%s,"result":{"resultType":"complete","tools":[{"name":"stale","description":"Initial cached tool","inputSchema":{"type":"object"}}],"ttlMs":60000}}\n' "$id"
+        \\      else
+        \\        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"refresh failed"}}\n' "$id"
+        \\      fi
+        \\      ;;
+        \\  esac
+        \\done
+    ;
+
+    var runtime = McpRuntime.init(alloc);
+    defer runtime.deinit();
+    for ([_][]const u8{ "alpha", "broken", "beta", "gamma" }) |name| {
+        if (std.mem.eql(u8, name, "broken")) {
+            try runtime.addServer(try shellMcpConfigForTest(alloc, name, broken_script));
+        } else {
+            const script = try std.fmt.allocPrint(alloc,
+                \\n=0
+                \\while IFS= read -r line; do
+                \\  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+                \\  case "$line" in
+                \\    *'"method":"server/discover"'*) printf '{{"jsonrpc":"2.0","id":%s,"result":{{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{{"tools":{{}}}}}}}}\n' "$id" ;;
+                \\    *'"method":"tools/list"'*)
+                \\      n=$((n + 1))
+                \\      if [ "$n" -eq 1 ]; then
+                \\        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"resultType":"complete","tools":[{{"name":"init","description":"Initial tool","inputSchema":{{"type":"object"}}}}],"ttlMs":60000}}}}\n' "$id"
+                \\      else
+                \\        : > "{s}/entered_{s}"
+                \\        i=0
+                \\        concurrent=0
+                \\        while [ "$i" -lt 60 ]; do
+                \\          if [ -f "{s}/entered_alpha" ] && [ -f "{s}/entered_beta" ] && [ -f "{s}/entered_gamma" ]; then
+                \\            concurrent=1
+                \\            break
+                \\          fi
+                \\          sleep 0.05
+                \\          i=$((i + 1))
+                \\        done
+                \\        sleep 0.2
+                \\        if [ "$concurrent" -eq 1 ]; then
+                \\          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"resultType":"complete","tools":[{{"name":"fresh","description":"Refreshed concurrently","inputSchema":{{"type":"object"}}}}],"ttlMs":60000}}}}\n' "$id"
+                \\        else
+                \\          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"resultType":"complete","tools":[{{"name":"serial","description":"Barrier timed out","inputSchema":{{"type":"object"}}}}],"ttlMs":60000}}}}\n' "$id"
+                \\        fi
+                \\      fi
+                \\      ;;
+                \\  esac
+                \\done
+            , .{ barrier_dir, name, barrier_dir, barrier_dir, barrier_dir });
+            defer alloc.free(script);
+            try runtime.addServer(try shellMcpConfigForTest(alloc, name, script));
+        }
+    }
+
+    runtime.connectAll(.{});
+    for (runtime.servers.items) |server| {
+        try std.testing.expectEqual(ServerState.ready, server.state.load(.acquire));
+        if (server.tool_catalog.metadata) |*metadata| {
+            metadata.* = catalog_freshness.requestRefresh(metadata.*);
+        }
+    }
+
+    const prepared_query = try lexical_relevance.prepare("");
+    var result = try runtime.searchToolsPrepared(
+        alloc,
+        .{ .query = &prepared_query, .kind = .mcp, .limit = 10 },
+        .{},
+        .{},
+        .unrestricted,
+        null,
+        .{},
+    );
+    defer result.deinit(alloc);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, result.model_output, .{});
+    defer parsed.deinit();
+    const tools = parsed.value.object.get("tools").?.array.items;
+    const expected = [_][]const u8{
+        "mcp_alpha_fresh",
+        "mcp_beta_fresh",
+        "mcp_broken_stale",
+        "mcp_gamma_fresh",
+    };
+    try std.testing.expectEqual(expected.len, tools.len);
+    for (expected, 0..) |expected_name, idx| {
+        try std.testing.expectEqualStrings(expected_name, tools[idx].object.get("name").?.string);
+    }
+    for (healthy_names) |name| {
+        const marker = try std.fmt.allocPrint(alloc, "entered_{s}", .{name});
+        defer alloc.free(marker);
+        try tmp.dir.access(std.testing.io, marker, .{});
+    }
+}
+
+test "searchToolsPrepared honors cancellation and server filtering during concurrent catalog refresh" {
+    try test_tier.requireSlow();
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return test_tier.skip(.platform_unsupported, "requires a POSIX shell fixture");
+    test_config.setForTest(&.{ .mcp_protocol_version = modern_protocol_version });
+    defer test_config.restoreForTest();
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const marker_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(marker_dir);
+
+    var runtime = McpRuntime.init(alloc);
+    defer runtime.deinit();
+    for ([_][]const u8{ "alpha", "beta" }) |name| {
+        const script = try std.fmt.allocPrint(alloc,
+            \\n=0
+            \\while IFS= read -r line; do
+            \\  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+            \\  case "$line" in
+            \\    *'"method":"server/discover"'*) printf '{{"jsonrpc":"2.0","id":%s,"result":{{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{{"tools":{{}}}}}}}}\n' "$id" ;;
+            \\    *'"method":"tools/list"'*)
+            \\      n=$((n + 1))
+            \\      if [ "$n" -eq 1 ]; then
+            \\        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"resultType":"complete","tools":[{{"name":"init","inputSchema":{{"type":"object"}}}}],"ttlMs":60000}}}}\n' "$id"
+            \\      else
+            \\        : > "{s}/refreshed_{s}"
+            \\        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"resultType":"complete","tools":[{{"name":"fresh","inputSchema":{{"type":"object"}}}}],"ttlMs":60000}}}}\n' "$id"
+            \\      fi
+            \\      ;;
+            \\  esac
+            \\done
+        , .{ marker_dir, name });
+        defer alloc.free(script);
+        try runtime.addServer(try shellMcpConfigForTest(alloc, name, script));
+    }
+
+    runtime.connectAll(.{});
+    for (runtime.servers.items) |server| {
+        try std.testing.expectEqual(ServerState.ready, server.state.load(.acquire));
+        if (server.tool_catalog.metadata) |*metadata| {
+            metadata.* = catalog_freshness.requestRefresh(metadata.*);
+        }
+    }
+
+    // Cancellation stops DiscoveryBatch from claiming any server for refresh.
+    var cancel = std.atomic.Value(bool).init(true);
+    var guard = try OperationAccessGuard.init(alloc, .unrestricted, runtime.generation);
+    defer guard.deinit();
+    runtime.refreshAllToolCatalogs(&cancel, &guard, null, .{});
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "refreshed_alpha", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "refreshed_beta", .{}));
+
+    const prepared_query = try lexical_relevance.prepare("");
+    try std.testing.expectError(
+        error.Cancelled,
+        runtime.searchToolsPrepared(
+            alloc,
+            .{ .query = &prepared_query, .kind = .mcp, .limit = 10 },
+            .{},
+            .{},
+            .unrestricted,
+            &cancel,
+            .{},
+        ),
+    );
+
+    // Filtering to one server refreshes only that server.
+    cancel.store(false, .release);
+    var filtered = try runtime.searchToolsPrepared(
+        alloc,
+        .{ .query = &prepared_query, .kind = .mcp, .server = "beta", .limit = 10 },
+        .{},
+        .{},
+        .unrestricted,
+        &cancel,
+        .{},
+    );
+    defer filtered.deinit(alloc);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "refreshed_alpha", .{}));
+    try tmp.dir.access(std.testing.io, "refreshed_beta", .{});
+    try std.testing.expect(std.mem.find(u8, filtered.model_output, "mcp_beta_fresh") != null);
+    try std.testing.expect(std.mem.find(u8, filtered.model_output, "mcp_alpha_") == null);
 }
