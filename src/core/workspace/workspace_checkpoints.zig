@@ -98,6 +98,89 @@ pub const CheckpointRef = struct {
     }
 };
 
+pub const CachedFile = struct {
+    inode: std.Io.File.INode,
+    size: u64,
+    mtime: std.Io.Timestamp,
+    ctime: std.Io.Timestamp,
+    mode: u32,
+    digest: Digest,
+};
+
+pub const ScanStats = struct {
+    regular_file_reads: usize = 0,
+    cache_hits: usize = 0,
+    cache_misses: usize = 0,
+};
+
+/// In-memory metadata cache for incremental workspace captures. Bound to a
+/// specific workspace root, storage root, mount identity, device, and root
+/// inode; never persisted on disk and never trusted by prepare/restore.
+pub const ScanCache = struct {
+    workspace_root: []u8 = &.{},
+    storage_root: []u8 = &.{},
+    mount_identity: MountIdentity = @splat(0),
+    device: u64 = 0,
+    root_inode: u64 = 0,
+    captured_at_ns: i96 = 0,
+    entries: std.StringHashMapUnmanaged(CachedFile) = .empty,
+
+    pub fn deinit(self: *ScanCache, alloc: Allocator) void {
+        self.clear(alloc);
+    }
+
+    pub fn clear(self: *ScanCache, alloc: Allocator) void {
+        var it = self.entries.keyIterator();
+        while (it.next()) |key| mem_utils.free(alloc, key.*);
+        self.entries.deinit(alloc);
+        self.entries = .empty;
+        if (self.workspace_root.len > 0) mem_utils.free(alloc, self.workspace_root);
+        if (self.storage_root.len > 0) mem_utils.free(alloc, self.storage_root);
+        self.* = .{};
+    }
+
+    pub fn matchesRoots(self: *const ScanCache, workspace_root: []const u8, storage_root: []const u8) bool {
+        if (self.workspace_root.len == 0) return false;
+        return std.mem.eql(u8, self.workspace_root, workspace_root) and
+            std.mem.eql(u8, self.storage_root, storage_root);
+    }
+
+    fn matchesContext(self: *const ScanCache, ctx: Context) bool {
+        return self.matchesRoots(ctx.root, ctx.store) and
+            std.mem.eql(u8, &self.mount_identity, &ctx.mount_identity) and
+            self.device == ctx.device and
+            self.root_inode == ctx.inode;
+    }
+
+    fn replace(
+        self: *ScanCache,
+        alloc: Allocator,
+        ctx: Context,
+        captured_at_ns: i96,
+        next_entries: *const std.StringHashMapUnmanaged(CachedFile),
+    ) !void {
+        var replacement: ScanCache = .{
+            .workspace_root = try mem_utils.dupe(alloc, ctx.root),
+            .storage_root = try mem_utils.dupe(alloc, ctx.store),
+            .mount_identity = ctx.mount_identity,
+            .device = ctx.device,
+            .root_inode = ctx.inode,
+            .captured_at_ns = captured_at_ns,
+            .entries = .empty,
+        };
+        errdefer replacement.deinit(alloc);
+        try replacement.entries.ensureTotalCapacity(alloc, next_entries.count());
+        var it = next_entries.iterator();
+        while (it.next()) |entry| {
+            const owned_key = try mem_utils.dupe(alloc, entry.key_ptr.*);
+            errdefer mem_utils.free(alloc, owned_key);
+            replacement.entries.putAssumeCapacity(owned_key, entry.value_ptr.*);
+        }
+        self.clear(alloc);
+        self.* = replacement;
+    }
+};
+
 pub const Kind = enum(u8) { directory, file, symlink };
 
 pub const Change = struct {
@@ -265,7 +348,11 @@ fn check_mount_fd(ctx: Context, fd: std.Io.File.Handle) !void {
 
 fn check_entry_mount(dir: std.Io.Dir, name: []const u8) !void {
     const parent_mount = try mount_identity_fd(dir.handle);
-    if (builtin.os.tag == .linux) {
+    try check_entry_mount_with_parent(dir, parent_mount, name);
+}
+
+fn check_entry_mount_with_parent(dir: std.Io.Dir, parent_mount: MountIdentity, name: []const u8) !void {
+    if (comptime builtin.os.tag == .linux) {
         if (name.len > limits.path_bytes) return error.InvalidPath;
         var name_buffer: [limits.path_bytes + 1]u8 = undefined;
         @memcpy(name_buffer[0..name.len], name);
@@ -286,6 +373,113 @@ fn check_entry_mount(dir: std.Io.Dir, name: []const u8) !void {
     }
 }
 
+fn linux_device_id(major: u32, minor: u32) u64 {
+    return (@as(u64, minor) & 0xff) |
+        ((@as(u64, major) & 0xfff) << 8) |
+        ((@as(u64, minor) & ~@as(u64, 0xff)) << 12) |
+        ((@as(u64, major) & ~@as(u64, 0xfff)) << 32);
+}
+
+fn linux_statx_kind(stx_mode: u16) std.Io.File.Kind {
+    return switch (stx_mode & std.os.linux.S.IFMT) {
+        std.os.linux.S.IFDIR => .directory,
+        std.os.linux.S.IFCHR => .character_device,
+        std.os.linux.S.IFBLK => .block_device,
+        std.os.linux.S.IFREG => .file,
+        std.os.linux.S.IFIFO => .named_pipe,
+        std.os.linux.S.IFLNK => .sym_link,
+        std.os.linux.S.IFSOCK => .unix_domain_socket,
+        else => .unknown,
+    };
+}
+
+fn stat_from_linux_statx(stx: *const std.os.linux.Statx) std.Io.File.Stat {
+    return .{
+        .inode = stx.ino,
+        .nlink = stx.nlink,
+        .size = stx.size,
+        .permissions = .fromMode(stx.mode),
+        .kind = linux_statx_kind(stx.mode),
+        .atime = if (!stx.mask.ATIME) null else .{
+            .nanoseconds = @intCast(@as(i128, stx.atime.sec) * std.time.ns_per_s + stx.atime.nsec),
+        },
+        .mtime = .{ .nanoseconds = @intCast(@as(i128, stx.mtime.sec) * std.time.ns_per_s + stx.mtime.nsec) },
+        .ctime = .{ .nanoseconds = @intCast(@as(i128, stx.ctime.sec) * std.time.ns_per_s + stx.ctime.nsec) },
+        .block_size = if (stx.mask.BLOCKS) stx.blksize else 1,
+    };
+}
+
+/// Inspects a directory entry without following symlinks and verifies its mount
+/// identity and device against the parent directory and workspace context.
+/// On Linux, a single statx syscall retrieves both basic stats and mount ID.
+fn stat_entry_on_mount(ctx: Context, dir: std.Io.Dir, parent_mount: MountIdentity, name: []const u8) !std.Io.File.Stat {
+    if (comptime builtin.os.tag == .linux) {
+        if (name.len > limits.path_bytes) return error.InvalidPath;
+        var name_buffer: [limits.path_bytes + 1]u8 = undefined;
+        @memcpy(name_buffer[0..name.len], name);
+        name_buffer[name.len] = 0;
+        const linux = std.os.linux;
+        var stx = std.mem.zeroes(linux.Statx);
+        var mask = linux.STATX.BASIC_STATS;
+        mask.MNT_ID = true;
+        mask.MNT_ID_UNIQUE = true;
+        while (true) {
+            switch (linux.errno(linux.statx(dir.handle, name_buffer[0..name.len :0], linux.AT.SYMLINK_NOFOLLOW, mask, &stx))) {
+                .SUCCESS => break,
+                .INTR => continue,
+                .NOENT => return error.FileNotFound,
+                .LOOP => return error.SymLinkLoop,
+                .ACCES => return error.AccessDenied,
+                .NOTDIR => return error.NotDir,
+                .NOSYS, .INVAL, .OPNOTSUPP => return error.MountIdentityUnavailable,
+                else => return error.MountIdentityFailed,
+            }
+        }
+        if (!stx.mask.MNT_ID and !stx.mask.MNT_ID_UNIQUE) return error.MountIdentityUnavailable;
+        try require_same_mount(parent_mount, hash(std.mem.asBytes(&stx.mnt_id)));
+        if (linux_device_id(stx.dev_major, stx.dev_minor) != ctx.device) return error.MountBoundary;
+        return stat_from_linux_statx(&stx);
+    } else {
+        const stat = try dir.statFile(io_mod.getIo(), name, .{ .follow_symlinks = false });
+        if (try pathing.directoryEntryDevice(dir, name) != ctx.device) return error.MountBoundary;
+        if (stat.kind == .file) {
+            const child = try dir.openFile(io_mod.getIo(), name, .{ .follow_symlinks = false, .allow_directory = false });
+            defer child.close(io_mod.getIo());
+            try require_same_mount(parent_mount, try mount_identity_fd(child.handle));
+        }
+        // Directories verify mount identity when opened in scan_dir; links are not followed.
+        return stat;
+    }
+}
+
+var test_clock_offset_ns: i96 = 0;
+
+fn fs_clock_now_ns() i96 {
+    const base: i96 = blk: {
+        if (comptime builtin.os.tag == .linux) {
+            const linux = std.os.linux;
+            var ts: linux.timespec = undefined;
+            if (linux.errno(linux.clock_gettime(.REALTIME_COARSE, &ts)) == .SUCCESS) {
+                break :blk @intCast(@as(i128, ts.sec) * std.time.ns_per_s + ts.nsec);
+            }
+        }
+        break :blk std.Io.Timestamp.now(io_mod.getIo(), .real).nanoseconds;
+    };
+    return if (comptime builtin.is_test) base + test_clock_offset_ns else base;
+}
+
+fn is_racily_clean(stat: std.Io.File.Stat, prior_captured_at_ns: i96, current_clock_ns: i96) bool {
+    if (current_clock_ns < prior_captured_at_ns) return true;
+    const mtime_ns = stat.mtime.nanoseconds;
+    const ctime_ns = stat.ctime.nanoseconds;
+    if (mtime_ns >= prior_captured_at_ns or ctime_ns >= prior_captured_at_ns) return true;
+    const ns_per_s: i96 = std.time.ns_per_s;
+    const captured_sec = @divFloor(prior_captured_at_ns, ns_per_s);
+    if (@mod(mtime_ns, ns_per_s) == 0 and @divFloor(mtime_ns, ns_per_s) >= captured_sec) return true;
+    if (@mod(ctime_ns, ns_per_s) == 0 and @divFloor(ctime_ns, ns_per_s) >= captured_sec) return true;
+    return false;
+}
+
 fn check_live_root(ctx: Context) !void {
     try ctx.require_read(".");
     const root = try io_mod.openDirAbsoluteNoFollow(ctx.root, .{ .iterate = true });
@@ -302,6 +496,7 @@ const Context = struct {
     device: u64,
     inode: u64,
     mount_identity: MountIdentity,
+    storage_mount_identity: MountIdentity,
     policy: checkpoint_policy.Policy,
     policy_allocator: Allocator,
 
@@ -324,7 +519,18 @@ const Context = struct {
         if (!std.mem.eql(u8, root, actual_root)) return error.InvalidRoot;
         const actual_store = try io_mod.dirRealpathAlloc(alloc, storage, ".");
         if (!std.mem.eql(u8, store, actual_store)) return error.InvalidStorageRoot;
-        return .{ .workspace = workspace, .storage = storage, .root = root, .store = store, .device = try pathing.descriptorDevice(workspace.handle), .inode = ws_stat.inode, .mount_identity = try mount_identity_fd(workspace.handle), .policy = policy, .policy_allocator = alloc };
+        return .{
+            .workspace = workspace,
+            .storage = storage,
+            .root = root,
+            .store = store,
+            .device = try pathing.descriptorDevice(workspace.handle),
+            .inode = ws_stat.inode,
+            .mount_identity = try mount_identity_fd(workspace.handle),
+            .storage_mount_identity = try mount_identity_fd(storage.handle),
+            .policy = policy,
+            .policy_allocator = alloc,
+        };
     }
 
     fn require_read(self: Context, relative: []const u8) !void {
@@ -335,6 +541,13 @@ const Context = struct {
             if (std.mem.eql(u8, path, ".")) break;
             path = std.fs.path.dirname(path) orelse ".";
         }
+    }
+
+    /// Checks read permission for a single validated path whose ancestors have
+    /// already been verified during top-down traversal.
+    fn require_read_entry(self: Context, relative: []const u8) !void {
+        const path: []const u8 = if (relative.len == 0) "." else relative;
+        try self.policy.require_read(self.policy_allocator, path);
     }
 
     fn require_mutation(self: Context, relative: []const u8) !void {
@@ -350,13 +563,71 @@ const Context = struct {
 /// Allocates an owned reference. storage_root must already exist with mode 0700.
 /// Caller must quiesce writers; scanning is not an instantaneous snapshot.
 pub fn capture(alloc: Allocator, workspace_root: []const u8, storage_root: []const u8, policy: checkpoint_policy.Policy) !CheckpointRef {
+    return capture_cached(alloc, workspace_root, storage_root, policy, null, null);
+}
+
+/// Like `capture`, optionally reusing and updating an in-memory `ScanCache`
+/// bound to the same workspace root, storage root, mount identity, device, and
+/// root inode. Invalidates the cache on root, storage, mount, or identity mismatch.
+pub fn capture_cached(
+    alloc: Allocator,
+    workspace_root: []const u8,
+    storage_root: []const u8,
+    policy: checkpoint_policy.Policy,
+    cache: ?*ScanCache,
+    stats: ?*ScanStats,
+) !CheckpointRef {
+    if (cache) |c| {
+        if (c.workspace_root.len > 0 and !c.matchesRoots(workspace_root, storage_root)) {
+            c.clear(alloc);
+        }
+    }
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer mem_utils.deinit_arena(arena);
-    const ctx = try Context.init(arena.allocator(), workspace_root, storage_root, policy);
+    const a = arena.allocator();
+    const ctx = Context.init(a, workspace_root, storage_root, policy) catch |err| {
+        if (cache) |c| {
+            if (err == error.InvalidRoot or err == error.InvalidStorageRoot or err == error.MountBoundary or err == error.WorkspaceRootMismatch) {
+                c.clear(alloc);
+            }
+        }
+        return err;
+    };
     defer ctx.deinit();
-    const manifest = try scan(arena.allocator(), ctx);
-    const id = try save_manifest(arena.allocator(), ctx.storage, manifest);
-    return .{ .id = try mem_utils.dupe(alloc, id) };
+    const prior: ?*const ScanCache = if (cache) |c| blk: {
+        if (!c.matchesContext(ctx)) {
+            c.clear(alloc);
+            break :blk null;
+        }
+        break :blk c;
+    } else null;
+    var next_entries: std.StringHashMapUnmanaged(CachedFile) = .empty;
+    var captured_at_ns: i96 = 0;
+    const manifest = scan_internal(
+        a,
+        ctx,
+        prior,
+        if (cache != null) &next_entries else null,
+        &captured_at_ns,
+        stats,
+    ) catch |err| {
+        if (cache) |c| {
+            if (err == error.MountBoundary or err == error.WorkspaceRootMismatch) {
+                c.clear(alloc);
+            }
+        }
+        return err;
+    };
+    const id = try save_manifest(a, ctx.storage, manifest);
+    const owned_id = try mem_utils.dupe(alloc, id);
+    errdefer mem_utils.free(alloc, owned_id);
+    if (cache) |c| {
+        c.replace(alloc, ctx, captured_at_ns, &next_entries) catch {
+            // Cache update is an optimization; clear stale state on OOM.
+            c.clear(alloc);
+        };
+    }
+    return .{ .id = owned_id };
 }
 
 /// Validates all target blobs and captures current state for a confirmation
@@ -587,21 +858,115 @@ fn relative_to(root: []const u8, path: []const u8) []const u8 {
     return path[root.len + @as(usize, if (std.mem.eql(u8, root, "/")) 0 else 1) ..];
 }
 
-fn excluded_path(excluded: []const []const u8, path: []const u8) bool {
-    var parts = std.mem.splitScalar(u8, path, '/');
-    while (parts.next()) |part| if (std.mem.eql(u8, part, ".git")) return true;
-    for (excluded) |prefix| if (inside(prefix, path)) return true;
+fn binary_search_string(sorted: []const []const u8, target: []const u8) bool {
+    var low: usize = 0;
+    var high = sorted.len;
+    while (low < high) {
+        const mid = low + (high - low) / 2;
+        switch (std.mem.order(u8, sorted[mid], target)) {
+            .lt => low = mid + 1,
+            .gt => high = mid,
+            .eq => return true,
+        }
+    }
     return false;
 }
 
-fn add_exclusion(a: Allocator, list: *std.ArrayList([]const u8), ctx: Context, absolute: []const u8) !void {
+/// Path-component order where '/' sorts before all other characters so that
+/// after prefix pruning, any ancestor prefix of `path` is always the unique
+/// predecessor of `path` in a sorted slice.
+fn path_order(a: []const u8, b: []const u8) std.math.Order {
+    const min_len = @min(a.len, b.len);
+    for (a[0..min_len], b[0..min_len]) |ca, cb| {
+        if (ca == cb) continue;
+        if (ca == '/') return .lt;
+        if (cb == '/') return .gt;
+        return std.math.order(ca, cb);
+    }
+    return std.math.order(a.len, b.len);
+}
+
+fn path_less(_: void, a: []const u8, b: []const u8) bool {
+    return path_order(a, b) == .lt;
+}
+
+/// Sorted, prefix-pruned exclusion index supporting O(log E) prefix queries
+/// plus a small dynamic list for exclusions discovered mid-traversal.
+const ExclusionIndex = struct {
+    sorted: []const []const u8 = &.{},
+    dynamic: std.ArrayList([]const u8) = .empty,
+
+    fn init(a: Allocator, items: []const []const u8) !ExclusionIndex {
+        if (items.len == 0) return .{};
+        const copy = try a.alloc([]const u8, items.len);
+        @memcpy(copy, items);
+        sort_utils.sort([]const u8, copy, {}, path_less);
+        var kept: usize = 0;
+        for (copy) |path| {
+            if (kept > 0 and inside(copy[kept - 1], path)) continue;
+            copy[kept] = path;
+            kept += 1;
+        }
+        return .{ .sorted = copy[0..kept] };
+    }
+
+    fn add_dynamic(self: *ExclusionIndex, a: Allocator, path: []const u8) !void {
+        if (self.contains(path)) return;
+        try self.dynamic.append(a, path);
+    }
+
+    fn contains(self: *const ExclusionIndex, path: []const u8) bool {
+        if (self.sorted.len > 0) {
+            var low: usize = 0;
+            var high = self.sorted.len;
+            while (low < high) {
+                const mid = low + (high - low) / 2;
+                switch (path_order(self.sorted[mid], path)) {
+                    .lt => low = mid + 1,
+                    .gt => high = mid,
+                    .eq => return true,
+                }
+            }
+            if (low > 0 and inside(self.sorted[low - 1], path)) return true;
+        }
+        for (self.dynamic.items) |prefix| {
+            if (inside(prefix, path)) return true;
+        }
+        return false;
+    }
+};
+
+fn excluded_path(excluded: []const []const u8, path: []const u8) bool {
+    var parts = std.mem.splitScalar(u8, path, '/');
+    while (parts.next()) |part| if (std.mem.eql(u8, part, ".git")) return true;
+    if (excluded.len == 0) return false;
+    var end: usize = 0;
+    while (end < path.len) {
+        end = std.mem.findScalarPos(u8, path, end, '/') orelse path.len;
+        if (binary_search_string(excluded, path[0..end])) return true;
+        if (end < path.len) end += 1;
+    }
+    return false;
+}
+
+fn add_exclusion(
+    a: Allocator,
+    list: *std.ArrayList([]const u8),
+    seen: *std.StringHashMapUnmanaged(void),
+    index: ?*ExclusionIndex,
+    ctx: Context,
+    absolute: []const u8,
+) !void {
     if (inside(absolute, ctx.root)) return error.ExcludedWorkspaceRoot;
     if (!inside(ctx.root, absolute)) return;
     const rel = relative_to(ctx.root, absolute);
     try validate_relative(rel);
-    for (list.items) |item| if (std.mem.eql(u8, item, rel)) return;
+    if (seen.contains(rel)) return;
     if (list.items.len >= limits.entries) return error.CheckpointLimitExceeded;
-    try list.append(a, try mem_utils.dupe(a, rel));
+    const duped = try mem_utils.dupe(a, rel);
+    try list.append(a, duped);
+    try seen.put(a, duped, {});
+    if (index) |idx| try idx.add_dynamic(a, duped);
 }
 
 // Windows permissions are attributes, not POSIX modes; Context.init already
@@ -623,8 +988,20 @@ fn mode(stat: std.Io.File.Stat) !u32 {
 }
 
 fn scan(a: Allocator, ctx: Context) !Manifest {
+    return scan_internal(a, ctx, null, null, null, null);
+}
+
+fn scan_internal(
+    a: Allocator,
+    ctx: Context,
+    prior_cache: ?*const ScanCache,
+    next_cache: ?*std.StringHashMapUnmanaged(CachedFile),
+    captured_at_ns_out: ?*i96,
+    stats: ?*ScanStats,
+) !Manifest {
     var excluded: std.ArrayList([]const u8) = .empty;
-    try add_exclusion(a, &excluded, ctx, ctx.store);
+    var excluded_seen: std.StringHashMapUnmanaged(void) = .empty;
+    try add_exclusion(a, &excluded, &excluded_seen, null, ctx, ctx.store);
     if (io_mod.getenv("HOME")) |home| {
         if (!std.fs.path.isAbsolute(home)) return error.InvalidProfileRoot;
         // Settings resolves HOME before opening .reirin without following that
@@ -635,7 +1012,7 @@ fn scan(a: Allocator, ctx: Context) !Manifest {
             else => return err,
         };
         const profile = try std.fs.path.join(a, &.{ actual_home, ".reirin" });
-        try add_exclusion(a, &excluded, ctx, profile);
+        try add_exclusion(a, &excluded, &excluded_seen, null, ctx, profile);
     }
     // Build output, caches and dependencies are regenerable and often huge.
     // Git decides inside a work tree; otherwise the workspace's own .gitignore
@@ -643,17 +1020,39 @@ fn scan(a: Allocator, ctx: Context) !Manifest {
     const ignored = try workspace_files.gitIgnoredPaths(a, ctx.root) orelse try ignore_file_paths(a, ctx, excluded.items);
     for (ignored) |path| {
         try validate_relative(path);
-        try excluded.append(a, path);
+        if (!excluded_seen.contains(path)) {
+            try excluded.append(a, path);
+            try excluded_seen.put(a, path, {});
+        }
     }
     // Discover administrative redirects before reading file bodies. A .git file
     // can point at an otherwise ordinary-looking directory earlier in sort order.
+    var discover_index = try ExclusionIndex.init(a, excluded.items);
     var visited: usize = 0;
-    _ = try discover(a, ctx, ctx.workspace, "", &excluded, &visited, 0);
+    _ = try discover(a, ctx, ctx.workspace, "", &excluded, &excluded_seen, &discover_index, &visited, 0);
     sort_unique(&excluded);
+    const scan_index = try ExclusionIndex.init(a, excluded.items);
+    const scan_started_ns = fs_clock_now_ns();
+    if (captured_at_ns_out) |out| out.* = scan_started_ns;
     var entries: std.ArrayList(Entry) = .empty;
     var total: u64 = 0;
     var linked: std.ArrayList([]const u8) = .empty;
-    try scan_dir(a, ctx, ctx.workspace, "", excluded.items, &entries, &linked, &total, 0);
+    try scan_dir(
+        a,
+        ctx,
+        ctx.workspace,
+        ctx.mount_identity,
+        "",
+        &scan_index,
+        prior_cache,
+        next_cache,
+        scan_started_ns,
+        stats,
+        &entries,
+        &linked,
+        &total,
+        0,
+    );
     // Hard-linked files share bytes with paths outside the manifest (package
     // manager stores); restoring one would silently split that identity, so
     // they are recorded as protected exclusions instead of captured.
@@ -713,50 +1112,59 @@ const SizedDir = struct {
 /// Excludes Git administrative entries, files too large to capture, and
 /// oversized directories, returning the retained size of `dir`. At the root,
 /// the largest remaining directories are excluded until the capture bounds fit.
-fn discover(a: Allocator, ctx: Context, dir: std.Io.Dir, prefix: []const u8, excluded: *std.ArrayList([]const u8), visited: *usize, depth: usize) anyerror!Size {
+fn discover(
+    a: Allocator,
+    ctx: Context,
+    dir: std.Io.Dir,
+    prefix: []const u8,
+    excluded: *std.ArrayList([]const u8),
+    excluded_seen: *std.StringHashMapUnmanaged(void),
+    exclusion_index: *ExclusionIndex,
+    visited: *usize,
+    depth: usize,
+) anyerror!Size {
     if (depth > limits.depth) return error.CheckpointLimitExceeded;
-    try ctx.require_read(prefix);
+    if (depth == 0) try ctx.require_read_entry(".");
     var size: Size = .{};
     var children: std.ArrayList(SizedDir) = .empty;
     var iter = dir.iterate();
-    entries: while (try iter.next(io_mod.getIo())) |item| {
+    while (try iter.next(io_mod.getIo())) |item| {
         visited.* += 1;
         if (visited.* > limits.discovery_entries) return error.CheckpointLimitExceeded;
         const path = try join_relative(a, prefix, item.name);
         // Excluded private/runtime trees are never inspected as workspace data.
-        for (excluded.items) |skip| if (inside(skip, path)) continue :entries;
-        try ctx.require_read(path);
+        if (exclusion_index.contains(path)) continue;
+        try ctx.require_read_entry(path);
         if (!std.mem.eql(u8, item.name, ".git") and std.ascii.eqlIgnoreCase(item.name, ".git")) {
-            try ctx.require_read(try join_relative(a, prefix, ".git"));
+            try ctx.require_read_entry(try join_relative(a, prefix, ".git"));
         }
         if (try is_git_entry(dir, item.name)) {
             const absolute = try std.fs.path.join(a, &.{ ctx.root, path });
-            try add_exclusion(a, excluded, ctx, absolute);
+            try add_exclusion(a, excluded, excluded_seen, exclusion_index, ctx, absolute);
             const stat = try dir.statFile(io_mod.getIo(), item.name, .{ .follow_symlinks = false });
             if (stat.kind == .file) {
                 const bytes = try read_regular(a, dir, item.name, 64 * 1024);
                 defer mem_utils.free(a, bytes);
                 const text = std.mem.trim(u8, bytes, " \t\r\n");
                 if (!std.mem.startsWith(u8, text, "gitdir: ")) return error.InvalidGitAdministrativeEntry;
-                try git_redirect(a, ctx, prefix, text[8..], excluded);
+                try git_redirect(a, ctx, prefix, text[8..], excluded, excluded_seen, exclusion_index);
             } else if (stat.kind == .sym_link) {
                 var buffer: [limits.path_bytes]u8 = undefined;
                 const n = try dir.readLink(io_mod.getIo(), item.name, &buffer);
-                try git_redirect(a, ctx, prefix, buffer[0..n], excluded);
+                try git_redirect(a, ctx, prefix, buffer[0..n], excluded, excluded_seen, exclusion_index);
             } else if (stat.kind != .directory) return error.InvalidGitAdministrativeEntry;
             continue;
         }
-        if (excluded_path(excluded.items, path)) continue;
         const stat = try dir.statFile(io_mod.getIo(), item.name, .{ .follow_symlinks = false });
         switch (stat.kind) {
             .directory => {
                 const child = try dir.openDir(io_mod.getIo(), item.name, .{ .iterate = true, .follow_symlinks = false });
                 defer child.close(io_mod.getIo());
                 try check_mount_fd(ctx, child.handle);
-                var child_size = try discover(a, ctx, child, path, excluded, visited, depth + 1);
+                var child_size = try discover(a, ctx, child, path, excluded, excluded_seen, exclusion_index, visited, depth + 1);
                 child_size.entries +|= 1;
                 if (child_size.oversized()) {
-                    try exclude_relative(a, excluded, ctx, path);
+                    try exclude_relative(a, excluded, excluded_seen, exclusion_index, ctx, path);
                 } else {
                     size.add(child_size);
                     if (depth == 0) try children.append(a, .{ .path = path, .size = child_size });
@@ -764,7 +1172,7 @@ fn discover(a: Allocator, ctx: Context, dir: std.Io.Dir, prefix: []const u8, exc
             },
             // Hard-linked files are excluded by scan_dir and never captured.
             .file => if (stat.size > limits.file_bytes) {
-                try exclude_relative(a, excluded, ctx, path);
+                try exclude_relative(a, excluded, excluded_seen, exclusion_index, ctx, path);
             } else size.add(.{ .entries = 1, .bytes = if (stat.nlink != 1) 0 else stat.size }),
             else => size.add(.{ .entries = 1 }),
         }
@@ -773,7 +1181,7 @@ fn discover(a: Allocator, ctx: Context, dir: std.Io.Dir, prefix: []const u8, exc
         sort_utils.sort(SizedDir, children.items, {}, SizedDir.larger);
         for (children.items) |child| {
             if (size.entries <= limits.entries and size.bytes <= limits.total_bytes) break;
-            try exclude_relative(a, excluded, ctx, child.path);
+            try exclude_relative(a, excluded, excluded_seen, exclusion_index, ctx, child.path);
             size.entries -= child.size.entries;
             size.bytes -= child.size.bytes;
         }
@@ -781,8 +1189,15 @@ fn discover(a: Allocator, ctx: Context, dir: std.Io.Dir, prefix: []const u8, exc
     return size;
 }
 
-fn exclude_relative(a: Allocator, excluded: *std.ArrayList([]const u8), ctx: Context, relative: []const u8) !void {
-    try add_exclusion(a, excluded, ctx, try std.fs.path.join(a, &.{ ctx.root, relative }));
+fn exclude_relative(
+    a: Allocator,
+    excluded: *std.ArrayList([]const u8),
+    excluded_seen: *std.StringHashMapUnmanaged(void),
+    exclusion_index: *ExclusionIndex,
+    ctx: Context,
+    relative: []const u8,
+) !void {
+    try add_exclusion(a, excluded, excluded_seen, exclusion_index, ctx, try std.fs.path.join(a, &.{ ctx.root, relative }));
 }
 
 /// Manifests require strictly increasing exclusions; sources may overlap.
@@ -827,11 +1242,19 @@ fn is_git_entry(dir: std.Io.Dir, name: []const u8) !bool {
     return git.inode == entry.inode and git.kind == entry.kind;
 }
 
-fn git_redirect(a: Allocator, ctx: Context, prefix: []const u8, target: []const u8, excluded: *std.ArrayList([]const u8)) !void {
+fn git_redirect(
+    a: Allocator,
+    ctx: Context,
+    prefix: []const u8,
+    target: []const u8,
+    excluded: *std.ArrayList([]const u8),
+    excluded_seen: *std.StringHashMapUnmanaged(void),
+    exclusion_index: *ExclusionIndex,
+) !void {
     if (target.len == 0 or std.mem.findScalar(u8, target, 0) != null) return error.InvalidGitAdministrativeEntry;
     const base = try std.fs.path.join(a, &.{ ctx.root, prefix });
     const absolute = try std.fs.path.resolve(a, &.{ base, target });
-    try add_exclusion(a, excluded, ctx, absolute);
+    try add_exclusion(a, excluded, excluded_seen, exclusion_index, ctx, absolute);
     // Never inspect outside the workspace, even for Git metadata.
     if (!inside(ctx.root, absolute)) return;
     const admin_relative = relative_to(ctx.root, absolute);
@@ -846,20 +1269,34 @@ fn git_redirect(a: Allocator, ctx: Context, prefix: []const u8, target: []const 
     };
     defer mem_utils.free(a, common);
     const common_path = try std.fs.path.resolve(a, &.{ absolute, std.mem.trim(u8, common, "\r\n") });
-    try add_exclusion(a, excluded, ctx, common_path);
+    try add_exclusion(a, excluded, excluded_seen, exclusion_index, ctx, common_path);
 }
 
-fn scan_dir(a: Allocator, ctx: Context, dir: std.Io.Dir, prefix: []const u8, excluded: []const []const u8, entries: *std.ArrayList(Entry), linked: *std.ArrayList([]const u8), total: *u64, depth: usize) anyerror!void {
+fn scan_dir(
+    a: Allocator,
+    ctx: Context,
+    dir: std.Io.Dir,
+    parent_mount: MountIdentity,
+    prefix: []const u8,
+    exclusion_index: *const ExclusionIndex,
+    prior_cache: ?*const ScanCache,
+    next_cache: ?*std.StringHashMapUnmanaged(CachedFile),
+    scan_started_ns: i96,
+    stats: ?*ScanStats,
+    entries: *std.ArrayList(Entry),
+    linked: *std.ArrayList([]const u8),
+    total: *u64,
+    depth: usize,
+) anyerror!void {
     if (depth > limits.depth) return error.CheckpointLimitExceeded;
-    try ctx.require_read(prefix);
+    if (depth == 0) try ctx.require_read_entry(".");
     var iter = dir.iterate();
     while (try iter.next(io_mod.getIo())) |item| {
         const path = try join_relative(a, prefix, item.name);
-        if (excluded_path(excluded, path)) continue;
+        if (std.mem.eql(u8, item.name, ".git") or exclusion_index.contains(path)) continue;
         if (entries.items.len >= limits.entries) return error.CheckpointLimitExceeded;
-        try ctx.require_read(path);
-        try check_entry_mount(dir, item.name);
-        const stat = try dir.statFile(io_mod.getIo(), item.name, .{ .follow_symlinks = false });
+        try ctx.require_read_entry(path);
+        const stat = try stat_entry_on_mount(ctx, dir, parent_mount, item.name);
         var entry = Entry{ .path = path, .kind = undefined };
         switch (stat.kind) {
             .directory => {
@@ -870,7 +1307,22 @@ fn scan_dir(a: Allocator, ctx: Context, dir: std.Io.Dir, prefix: []const u8, exc
                 try check_mount_fd(ctx, child.handle);
                 if ((try child.stat(io_mod.getIo())).inode != stat.inode) return error.WorkspaceChanged;
                 try entries.append(a, entry);
-                try scan_dir(a, ctx, child, path, excluded, entries, linked, total, depth + 1);
+                try scan_dir(
+                    a,
+                    ctx,
+                    child,
+                    ctx.mount_identity,
+                    path,
+                    exclusion_index,
+                    prior_cache,
+                    next_cache,
+                    scan_started_ns,
+                    stats,
+                    entries,
+                    linked,
+                    total,
+                    depth + 1,
+                );
                 continue;
             },
             .file => {
@@ -881,13 +1333,55 @@ fn scan_dir(a: Allocator, ctx: Context, dir: std.Io.Dir, prefix: []const u8, exc
                 if (stat.size > limits.file_bytes or total.* + stat.size > limits.total_bytes) return error.CheckpointLimitExceeded;
                 entry.kind = .file;
                 entry.mode = try mode(stat);
-                const bytes = try read_regular(a, dir, item.name, limits.file_bytes);
-                defer mem_utils.free(a, bytes);
-                if (bytes.len != stat.size) return error.WorkspaceChanged;
-                total.* += bytes.len;
-                entry.size = bytes.len;
-                entry.digest = hash(bytes);
-                try store_blob(a, ctx.storage, entry.digest, bytes);
+                var cache_hit = false;
+                if (prior_cache) |pc| {
+                    if (pc.entries.get(path)) |cached| {
+                        if (cached.inode == stat.inode and
+                            cached.size == stat.size and
+                            cached.mtime.nanoseconds == stat.mtime.nanoseconds and
+                            cached.ctime.nanoseconds == stat.ctime.nanoseconds and
+                            cached.mode == entry.mode and
+                            !is_racily_clean(stat, pc.captured_at_ns, scan_started_ns))
+                        {
+                            var blob_name_buf: [80]u8 = undefined;
+                            const blob_name = try std.fmt.bufPrint(&blob_name_buf, "blob-{s}", .{std.fmt.bytesToHex(cached.digest, .lower)});
+                            if (try existing_blob_on_mount(ctx.storage, ctx.storage_mount_identity, blob_name, @intCast(stat.size)) == .stored) {
+                                total.* += stat.size;
+                                entry.size = stat.size;
+                                entry.digest = cached.digest;
+                                cache_hit = true;
+                                if (stats) |s| s.cache_hits += 1;
+                            }
+                        }
+                    }
+                }
+                if (!cache_hit) {
+                    if (stats) |s| {
+                        s.cache_misses += 1;
+                        s.regular_file_reads += 1;
+                    }
+                    const bytes = try read_regular_known(a, dir, parent_mount, item.name, stat, limits.file_bytes);
+                    defer mem_utils.free(a, bytes);
+                    if (bytes.len != stat.size) return error.WorkspaceChanged;
+                    total.* += bytes.len;
+                    entry.size = bytes.len;
+                    entry.digest = hash(bytes);
+                    try store_blob_on_mount(a, ctx.storage, ctx.storage_mount_identity, entry.digest, bytes);
+                    const after = try stat_entry_on_mount(ctx, dir, parent_mount, item.name);
+                    if (!same_stat(stat, after)) return error.WorkspaceChanged;
+                }
+                if (next_cache) |nc| {
+                    try nc.put(a, path, .{
+                        .inode = stat.inode,
+                        .size = entry.size,
+                        .mtime = stat.mtime,
+                        .ctime = stat.ctime,
+                        .mode = entry.mode,
+                        .digest = entry.digest,
+                    });
+                }
+                try entries.append(a, entry);
+                continue;
             },
             .sym_link => {
                 entry.kind = .symlink;
@@ -898,9 +1392,8 @@ fn scan_dir(a: Allocator, ctx: Context, dir: std.Io.Dir, prefix: []const u8, exc
             },
             else => return error.UnsupportedEntry,
         }
-        const after = try dir.statFile(io_mod.getIo(), item.name, .{ .follow_symlinks = false });
+        const after = try stat_entry_on_mount(ctx, dir, parent_mount, item.name);
         if (!same_stat(stat, after)) return error.WorkspaceChanged;
-        if (try pathing.directoryEntryDevice(dir, item.name) != ctx.device) return error.MountBoundary;
         try entries.append(a, entry);
     }
 }
@@ -912,13 +1405,25 @@ fn same_stat(a: std.Io.File.Stat, b: std.Io.File.Stat) bool {
 }
 
 fn read_regular(a: Allocator, dir: std.Io.Dir, name: []const u8, bound: usize) ![]u8 {
-    try check_entry_mount(dir, name);
+    const parent_mount = try mount_identity_fd(dir.handle);
+    try check_entry_mount_with_parent(dir, parent_mount, name);
     const initial = try dir.statFile(io_mod.getIo(), name, .{ .follow_symlinks = false });
+    return read_regular_known(a, dir, parent_mount, name, initial, bound);
+}
+
+fn read_regular_known(
+    a: Allocator,
+    dir: std.Io.Dir,
+    parent_mount: MountIdentity,
+    name: []const u8,
+    initial: std.Io.File.Stat,
+    bound: usize,
+) ![]u8 {
     if (initial.kind != .file or initial.nlink != 1) return error.UnsafeFile;
     if (initial.size > bound) return error.CheckpointLimitExceeded;
     var file = try io_mod.openFileNoFollow(dir, name, .{ .follow_symlinks = false, .allow_directory = false });
     defer file.close(io_mod.getIo());
-    try require_same_mount(try mount_identity_fd(dir.handle), try mount_identity_fd(file.handle));
+    try require_same_mount(parent_mount, try mount_identity_fd(file.handle));
     if (!same_stat(initial, try file.stat(io_mod.getIo()))) return error.WorkspaceChanged;
     const bytes = try io_mod.readFileToEnd(a, &file, bound + 1);
     errdefer mem_utils.free(a, bytes);
@@ -1020,17 +1525,17 @@ const darwin_rename = struct {
 /// rename, and blob_bytes verifies size and digest before restore/prepare use
 /// it. A same-size corruption therefore fails restore preflight, before any
 /// workspace mutation, rather than capture.
-fn store_blob(a: Allocator, dir: std.Io.Dir, digest: Digest, bytes: []const u8) !void {
+fn store_blob_on_mount(a: Allocator, dir: std.Io.Dir, storage_mount: MountIdentity, digest: Digest, bytes: []const u8) !void {
     const name = try artifact_name(a, "blob-", digest);
     defer mem_utils.free(a, name);
-    switch (try existing_blob(dir, name, bytes.len)) {
+    switch (try existing_blob_on_mount(dir, storage_mount, name, bytes.len)) {
         .stored => return,
         .unverified => return verify_existing(a, dir, name, bytes),
         .absent => {},
     }
     publish_synced(dir, name, bytes) catch |err| switch (err) {
         // A concurrent or killed writer published the same digest first.
-        error.PathAlreadyExists => switch (try existing_blob(dir, name, bytes.len)) {
+        error.PathAlreadyExists => switch (try existing_blob_on_mount(dir, storage_mount, name, bytes.len)) {
             .stored => {},
             .unverified => try verify_existing(a, dir, name, bytes),
             .absent => return error.WorkspaceChanged,
@@ -1041,14 +1546,43 @@ fn store_blob(a: Allocator, dir: std.Io.Dir, digest: Digest, bytes: []const u8) 
 
 const BlobState = enum { absent, stored, unverified };
 
-fn existing_blob(dir: std.Io.Dir, name: []const u8, len: usize) !BlobState {
+fn existing_blob_on_mount(dir: std.Io.Dir, storage_mount: MountIdentity, name: []const u8, len: usize) !BlobState {
+    if (comptime builtin.os.tag == .linux) {
+        if (name.len > limits.path_bytes) return error.InvalidPath;
+        var name_buffer: [limits.path_bytes + 1]u8 = undefined;
+        @memcpy(name_buffer[0..name.len], name);
+        name_buffer[name.len] = 0;
+        const linux = std.os.linux;
+        var stx = std.mem.zeroes(linux.Statx);
+        var mask = linux.STATX.BASIC_STATS;
+        mask.MNT_ID = true;
+        mask.MNT_ID_UNIQUE = true;
+        while (true) {
+            switch (linux.errno(linux.statx(dir.handle, name_buffer[0..name.len :0], linux.AT.SYMLINK_NOFOLLOW, mask, &stx))) {
+                .SUCCESS => break,
+                .INTR => continue,
+                .NOENT => return .absent,
+                .LOOP => return error.SymLinkLoop,
+                .ACCES => return error.AccessDenied,
+                .NOSYS, .INVAL, .OPNOTSUPP => return error.MountIdentityUnavailable,
+                else => return error.MountIdentityFailed,
+            }
+        }
+        if (!stx.mask.MNT_ID and !stx.mask.MNT_ID_UNIQUE) return error.MountIdentityUnavailable;
+        if (linux_statx_kind(stx.mode) != .file or stx.nlink != 1) return error.UnsafeFile;
+        if (stx.size != len) return error.CorruptCheckpoint;
+        try require_same_mount(storage_mount, hash(std.mem.asBytes(&stx.mnt_id)));
+        // Not written by publish_synced (private_file); fall back to a full check.
+        if (stx.mode & 0o077 != 0) return .unverified;
+        return .stored;
+    }
     const stat = dir.statFile(io_mod.getIo(), name, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return .absent,
         else => return err,
     };
     if (stat.kind != .file or stat.nlink != 1) return error.UnsafeFile;
     if (stat.size != len) return error.CorruptCheckpoint;
-    try check_entry_mount(dir, name);
+    try check_entry_mount_with_parent(dir, storage_mount, name);
     // Not written by publish_synced (private_file); fall back to a full check.
     if (try mode_bits(stat.permissions) & 0o077 != 0) return .unverified;
     return .stored;
@@ -2610,4 +3144,347 @@ fn test_git(a: Allocator, cwd: []const u8, argv: []const []const u8) !void {
         .exited => |code| try std.testing.expectEqual(@as(u8, 0), code),
         else => return error.TestUnexpectedResult,
     }
+}
+
+fn test_hardlink(dir: std.Io.Dir, existing: []const u8, new_name: []const u8) !void {
+    var existing_buf: [limits.path_bytes + 1]u8 = undefined;
+    var new_buf: [limits.path_bytes + 1]u8 = undefined;
+    const existing_z = try std.fmt.bufPrintZ(&existing_buf, "{s}", .{existing});
+    const new_z = try std.fmt.bufPrintZ(&new_buf, "{s}", .{new_name});
+    if (comptime builtin.os.tag == .linux) {
+        if (std.os.linux.errno(std.os.linux.linkat(dir.handle, existing_z, dir.handle, new_z, 0)) != .SUCCESS) {
+            return error.TestHardlinkFailed;
+        }
+    } else {
+        const c = struct {
+            extern "c" fn linkat(c_int, [*:0]const u8, c_int, [*:0]const u8, c_int) c_int;
+        };
+        if (c.linkat(dir.handle, existing_z, dir.handle, new_z, 0) != 0) {
+            return error.TestHardlinkFailed;
+        }
+    }
+}
+
+fn test_set_mtime_ns(dir: std.Io.Dir, name: []const u8, mtime_ns: i96) !void {
+    var name_buf: [limits.path_bytes + 1]u8 = undefined;
+    const name_z = try std.fmt.bufPrintZ(&name_buf, "{s}", .{name});
+    const sec: isize = @intCast(@divFloor(mtime_ns, std.time.ns_per_s));
+    const nsec: isize = @intCast(@mod(mtime_ns, std.time.ns_per_s));
+    if (comptime builtin.os.tag == .linux) {
+        const ts = [2]std.os.linux.timespec{
+            .{ .sec = sec, .nsec = nsec },
+            .{ .sec = sec, .nsec = nsec },
+        };
+        if (std.os.linux.errno(std.os.linux.utimensat(dir.handle, name_z, &ts, std.os.linux.AT.SYMLINK_NOFOLLOW)) != .SUCCESS) {
+            return error.TestUtimensatFailed;
+        }
+    } else {
+        const c = struct {
+            const timespec = extern struct { tv_sec: isize, tv_nsec: isize };
+            extern "c" fn utimensat(c_int, [*:0]const u8, *const [2]timespec, c_int) c_int;
+        };
+        const ts = [2]c.timespec{
+            .{ .tv_sec = sec, .tv_nsec = nsec },
+            .{ .tv_sec = sec, .tv_nsec = nsec },
+        };
+        if (c.utimensat(dir.handle, name_z, &ts, std.c.AT.SYMLINK_NOFOLLOW) != 0) {
+            return error.TestUtimensatFailed;
+        }
+    }
+}
+
+test "workspace checkpoint exclusion index handles prefix pruning and punctuation ordering" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const raw = [_][]const u8{ "z/deep", "a-other", "a/b/c", "a", "a.ext", "b/sub", "b/sub-2" };
+    var idx = try ExclusionIndex.init(a, &raw);
+    try idx.add_dynamic(a, "dyn/dir");
+
+    // "a/b/c" is pruned because "a" covers it; "a-other" and "a.ext" remain distinct.
+    try std.testing.expect(idx.contains("a"));
+    try std.testing.expect(idx.contains("a/file"));
+    try std.testing.expect(idx.contains("a/b/c/d"));
+    try std.testing.expect(idx.contains("a-other"));
+    try std.testing.expect(idx.contains("a-other/file"));
+    try std.testing.expect(idx.contains("a.ext"));
+    try std.testing.expect(!idx.contains("a-another"));
+    try std.testing.expect(idx.contains("b/sub/x"));
+    try std.testing.expect(idx.contains("b/sub-2/x"));
+    try std.testing.expect(!idx.contains("b/sub2/x"));
+    try std.testing.expect(idx.contains("dyn/dir/file"));
+    try std.testing.expect(!idx.contains("dyn/dir2/file"));
+
+    // Byte-sorted excluded_path also handles '-' and '.' sorting before '/'.
+    const sorted = [_][]const u8{ "a", "a-other", "a.ext", "b/sub", "z/deep" };
+    try std.testing.expect(excluded_path(&sorted, "a/file"));
+    try std.testing.expect(excluded_path(&sorted, "a-other/file"));
+    try std.testing.expect(!excluded_path(&sorted, "a-another/file"));
+    try std.testing.expect(excluded_path(&sorted, "foo/.git/config"));
+}
+
+test "workspace checkpoint cached capture reuses metadata with zero file body reads on unchanged tree" {
+    try test_tier.requireSlow();
+    const a = std.testing.allocator;
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.workspace.createDir(std.testing.io, "sub", io_mod.private_dir_permissions);
+    try f.put("alpha.txt", "alpha contents");
+    try f.put("sub/beta.bin", "\x00\x01\x02beta\xff");
+    try f.workspace.symLink(std.testing.io, "alpha.txt", "link.txt", .{});
+
+    // Advance the capture clock past initial file timestamps so they are not racily clean.
+    test_clock_offset_ns = 10 * std.time.ns_per_s;
+    defer test_clock_offset_ns = 0;
+
+    var cache: ScanCache = .{};
+    defer cache.deinit(a);
+
+    var first_stats: ScanStats = .{};
+    var first = try capture_cached(a, f.root, f.store, allow_all(f.root), &cache, &first_stats);
+    defer first.deinit(a);
+    try std.testing.expectEqual(@as(usize, 2), first_stats.regular_file_reads);
+    try std.testing.expectEqual(@as(usize, 0), first_stats.cache_hits);
+
+    var second_stats: ScanStats = .{};
+    var second = try capture_cached(a, f.root, f.store, allow_all(f.root), &cache, &second_stats);
+    defer second.deinit(a);
+    try std.testing.expectEqualStrings(first.id, second.id);
+    try std.testing.expectEqual(@as(usize, 0), second_stats.regular_file_reads);
+    try std.testing.expectEqual(@as(usize, 2), second_stats.cache_hits);
+
+    var uncached = try capture(a, f.root, f.store, allow_all(f.root));
+    defer uncached.deinit(a);
+    try std.testing.expectEqualStrings(first.id, uncached.id);
+
+    // Switching workspace or storage root invalidates the cache and forces full reads.
+    var other = try Fixture.init();
+    defer other.deinit();
+    try other.put("other.txt", "other contents");
+    var other_stats: ScanStats = .{};
+    var other_ref = try capture_cached(a, other.root, other.store, allow_all(other.root), &cache, &other_stats);
+    defer other_ref.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), other_stats.regular_file_reads);
+    try std.testing.expectEqual(@as(usize, 0), other_stats.cache_hits);
+}
+
+test "workspace checkpoint cached capture invalidates on same-size edits mode symlink hardlink and racily clean writes" {
+    try test_tier.requireSlow();
+    const a = std.testing.allocator;
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.put("same.txt", "hello");
+    try f.put("mode.txt", "perms");
+    try f.put("hl.txt", "shared");
+    try f.put("racy.txt", "11111");
+    try f.workspace.symLink(std.testing.io, "same.txt", "sym", .{});
+
+    test_clock_offset_ns = 10 * std.time.ns_per_s;
+    defer test_clock_offset_ns = 0;
+
+    var cache: ScanCache = .{};
+    defer cache.deinit(a);
+    var ref1 = try capture_cached(a, f.root, f.store, allow_all(f.root), &cache, null);
+    defer ref1.deinit(a);
+
+    // 1. Same-size edit with updated mtime invalidates only the edited file.
+    const before_same = try f.workspace.statFile(std.testing.io, "same.txt", .{ .follow_symlinks = false });
+    try f.put("same.txt", "world");
+    try test_set_mtime_ns(f.workspace, "same.txt", before_same.mtime.nanoseconds + std.time.ns_per_s);
+    var edit_stats: ScanStats = .{};
+    var ref2 = try capture_cached(a, f.root, f.store, allow_all(f.root), &cache, &edit_stats);
+    defer ref2.deinit(a);
+    try std.testing.expect(!std.mem.eql(u8, ref1.id, ref2.id));
+    try std.testing.expectEqual(@as(usize, 1), edit_stats.regular_file_reads);
+    try std.testing.expectEqual(@as(usize, 3), edit_stats.cache_hits);
+
+    // 2. Mode change invalidates cache entry and updates manifest mode.
+    {
+        var file = try f.workspace.openFile(std.testing.io, "mode.txt", .{ .mode = .read_write });
+        defer file.close(std.testing.io);
+        try file.setPermissions(std.testing.io, try permissions_from_mode(0o755));
+    }
+    var mode_stats: ScanStats = .{};
+    var ref3 = try capture_cached(a, f.root, f.store, allow_all(f.root), &cache, &mode_stats);
+    defer ref3.deinit(a);
+    try std.testing.expect(!std.mem.eql(u8, ref2.id, ref3.id));
+    try std.testing.expectEqual(@as(usize, 1), mode_stats.regular_file_reads);
+
+    // 3. Symlink target change updates manifest without trusting stale state.
+    try f.workspace.deleteFile(std.testing.io, "sym");
+    try f.workspace.symLink(std.testing.io, "mode.txt", "sym", .{});
+    var ref4 = try capture_cached(a, f.root, f.store, allow_all(f.root), &cache, null);
+    defer ref4.deinit(a);
+    try std.testing.expect(!std.mem.eql(u8, ref3.id, ref4.id));
+
+    // 4. Hard link excludes the file instead of reusing its cached digest.
+    try test_hardlink(f.workspace, "hl.txt", "hl-alias.txt");
+    var ref5 = try capture_cached(a, f.root, f.store, allow_all(f.root), &cache, null);
+    defer ref5.deinit(a);
+    try std.testing.expect(!std.mem.eql(u8, ref4.id, ref5.id));
+    {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const ctx = try Context.init(arena.allocator(), f.root, f.store, allow_all(f.root));
+        defer ctx.deinit();
+        const manifest = try load_manifest(arena.allocator(), ctx, ref5.id);
+        try std.testing.expect(lookup(manifest, "hl.txt") == null);
+        try std.testing.expect(lookup(manifest, "hl-alias.txt") == null);
+        try std.testing.expect(excluded_path(manifest.excluded, "hl.txt"));
+        try std.testing.expect(excluded_path(manifest.excluded, "hl-alias.txt"));
+    }
+
+    // 5. Racily clean same-size write (identical metadata, mtime == captured_at_ns)
+    // forces a full re-read and produces the updated digest.
+    try f.put("racy.txt", "22222");
+    const racy_stat = try f.workspace.statFile(std.testing.io, "racy.txt", .{ .follow_symlinks = false });
+    cache.entries.getPtr("racy.txt").?.* = .{
+        .inode = racy_stat.inode,
+        .size = racy_stat.size,
+        .mtime = racy_stat.mtime,
+        .ctime = racy_stat.ctime,
+        .mode = try mode(racy_stat),
+        .digest = hash("11111"),
+    };
+    cache.captured_at_ns = racy_stat.mtime.nanoseconds;
+    var racy_stats: ScanStats = .{};
+    var ref6 = try capture_cached(a, f.root, f.store, allow_all(f.root), &cache, &racy_stats);
+    defer ref6.deinit(a);
+    try std.testing.expect(!std.mem.eql(u8, ref5.id, ref6.id));
+    try std.testing.expect(racy_stats.regular_file_reads >= 1);
+    {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const ctx = try Context.init(arena.allocator(), f.root, f.store, allow_all(f.root));
+        defer ctx.deinit();
+        const manifest = try load_manifest(arena.allocator(), ctx, ref6.id);
+        const entry = lookup(manifest, "racy.txt") orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualSlices(u8, &hash("22222"), &entry.digest);
+    }
+}
+
+test "workspace checkpoint cached capture re-reads and republishes when stored blob is deleted" {
+    try test_tier.requireSlow();
+    const a = std.testing.allocator;
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.put("keep.txt", "keep me");
+    try f.put("vanish.txt", "republish me");
+
+    test_clock_offset_ns = 10 * std.time.ns_per_s;
+    defer test_clock_offset_ns = 0;
+
+    var cache: ScanCache = .{};
+    defer cache.deinit(a);
+    var first = try capture_cached(a, f.root, f.store, allow_all(f.root), &cache, null);
+    defer first.deinit(a);
+
+    // Delete only vanish.txt's blob from storage.
+    const store = try io_mod.openDirAbsoluteNoFollow(f.store, .{ .iterate = true });
+    defer store.close(std.testing.io);
+    const blob_name = try artifact_name(a, "blob-", hash("republish me"));
+    defer a.free(blob_name);
+    try store.deleteFile(std.testing.io, blob_name);
+    try std.testing.expect(!try storage_has_blob(f.store, "republish me"));
+
+    var stats: ScanStats = .{};
+    var second = try capture_cached(a, f.root, f.store, allow_all(f.root), &cache, &stats);
+    defer second.deinit(a);
+    try std.testing.expectEqualStrings(first.id, second.id);
+    try std.testing.expectEqual(@as(usize, 1), stats.regular_file_reads);
+    try std.testing.expectEqual(@as(usize, 1), stats.cache_hits);
+    try std.testing.expect(try storage_has_blob(f.store, "republish me"));
+}
+
+test "workspace checkpoint cached capture still fails on policy read denial when all files are cached" {
+    try test_tier.requireSlow();
+    const a = std.testing.allocator;
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.put("public.txt", "public");
+    try f.put("secret.txt", "top secret");
+
+    test_clock_offset_ns = 10 * std.time.ns_per_s;
+    defer test_clock_offset_ns = 0;
+
+    var cache: ScanCache = .{};
+    defer cache.deinit(a);
+    var first = try capture_cached(a, f.root, f.store, allow_all(f.root), &cache, null);
+    defer first.deinit(a);
+
+    var deny_policy: RulePolicy = .{};
+    deny_policy.set(&.{.{ .permission = "read", .pattern = "secret.txt" }});
+    try std.testing.expectError(
+        error.CheckpointPermissionDenied,
+        capture_cached(a, f.root, f.store, deny_policy.policy(f.root), &cache, null),
+    );
+}
+
+test "workspace checkpoint benchmark compares uncached and cached capture with many files and exclusions" {
+    try test_tier.requireSlow();
+    const a = std.testing.allocator;
+    var f = try Fixture.init();
+    defer f.deinit();
+
+    // Create 2,000 tracked files across 20 directories and 250 ignored paths.
+    const num_dirs: usize = 20;
+    const files_per_dir: usize = 100;
+    const num_ignored: usize = 250;
+
+    var ignore_buf: std.Io.Writer.Allocating = .init(a);
+    defer mem_utils.deinitWriter(&ignore_buf);
+    for (0..num_ignored) |i| {
+        try ignore_buf.writer.print("ignored-{d:0>3}/\n", .{i});
+        var dir_name_buf: [32]u8 = undefined;
+        const dir_name = try std.fmt.bufPrint(&dir_name_buf, "ignored-{d:0>3}", .{i});
+        try f.workspace.createDir(std.testing.io, dir_name, io_mod.private_dir_permissions);
+    }
+    try f.put(".gitignore", ignore_buf.written());
+
+    const payload = "0123456789abcdef" ** 256; // 4 KiB per file
+    for (0..num_dirs) |d| {
+        var dir_name_buf: [32]u8 = undefined;
+        const dir_name = try std.fmt.bufPrint(&dir_name_buf, "pkg-{d:0>2}", .{d});
+        try f.workspace.createDir(std.testing.io, dir_name, io_mod.private_dir_permissions);
+        for (0..files_per_dir) |k| {
+            var file_path_buf: [64]u8 = undefined;
+            const file_path = try std.fmt.bufPrint(&file_path_buf, "pkg-{d:0>2}/file-{d:0>3}.txt", .{ d, k });
+            try f.put(file_path, payload);
+        }
+    }
+
+    test_clock_offset_ns = 10 * std.time.ns_per_s;
+    defer test_clock_offset_ns = 0;
+
+    var cache: ScanCache = .{};
+    defer cache.deinit(a);
+
+    const t0 = std.Io.Timestamp.now(std.testing.io, .awake);
+    var warm_stats: ScanStats = .{};
+    var ref_warm = try capture_cached(a, f.root, f.store, allow_all(f.root), &cache, &warm_stats);
+    defer ref_warm.deinit(a);
+    const t1 = std.Io.Timestamp.now(std.testing.io, .awake);
+
+    var cached_stats: ScanStats = .{};
+    var ref_cached = try capture_cached(a, f.root, f.store, allow_all(f.root), &cache, &cached_stats);
+    defer ref_cached.deinit(a);
+    const t2 = std.Io.Timestamp.now(std.testing.io, .awake);
+
+    var uncached_stats: ScanStats = .{};
+    var ref_uncached = try capture_cached(a, f.root, f.store, allow_all(f.root), null, &uncached_stats);
+    defer ref_uncached.deinit(a);
+    const t3 = std.Io.Timestamp.now(std.testing.io, .awake);
+
+    const expected_files = num_dirs * files_per_dir + 1; // +1 for .gitignore
+    try std.testing.expectEqualStrings(ref_uncached.id, ref_warm.id);
+    try std.testing.expectEqualStrings(ref_uncached.id, ref_cached.id);
+    try std.testing.expectEqual(expected_files, warm_stats.regular_file_reads);
+    try std.testing.expectEqual(@as(usize, 0), cached_stats.regular_file_reads);
+    try std.testing.expectEqual(expected_files, cached_stats.cache_hits);
+    try std.testing.expectEqual(expected_files, uncached_stats.regular_file_reads);
+
+    const uncached_ns = t3.nanoseconds - t2.nanoseconds;
+    const cached_ns = t2.nanoseconds - t1.nanoseconds;
+    _ = t0;
+    try std.testing.expect(cached_ns < uncached_ns);
 }
