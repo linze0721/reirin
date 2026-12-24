@@ -3969,6 +3969,9 @@ pub const TranscriptRuntime = struct {
     /// True only when the visible cache was rebuilt from an untrimmed,
     /// canonical entry source at `last_rendered_cols`.
     transcript_cache_origin_untrimmed: bool = false,
+    /// Per-entry rendered byte offsets and block-sequence boundary state for
+    /// incremental cache patching at `last_rendered_cols`.
+    transcript_render_index: transcript_store.TranscriptRenderIndex = .{},
     /// Visible byte-cache cap. This bounds `transcript.items`, which is
     /// the rendered tail used by viewport paint.
     max_transcript_bytes: usize = 256 * 1024,
@@ -4071,6 +4074,7 @@ pub const TranscriptRuntime = struct {
         self.full_detail_records.deinit(alloc);
         self.transcript.deinit(alloc);
         self.transcript_spare.deinit(alloc);
+        self.transcript_render_index.deinit(alloc);
         self.frame_scratch.deinit(alloc);
         _ = self.releasePendingResumeSource(alloc);
         for (self.folded_command_blocks.items) |*block| block.deinit(alloc);
@@ -6138,6 +6142,7 @@ pub const TranscriptRuntime = struct {
             .bytes = pending.bytes.?,
             .class = .command_output,
         } });
+        self.transcript_render_index.invalidate();
         pending.bytes = null;
         self.command_output_blocks.appendAssumeCapacity(pending.block.?);
         pending.block = null;
@@ -10107,6 +10112,7 @@ pub const TranscriptRuntime = struct {
             .lifecycle_pinned = false,
             .inline_hidden = spec.hide_inline,
         } });
+        self.transcript_render_index.invalidate();
         const search = self.toolDetailSearch(entry_id);
         if (search.index == self.tool_details.items.len) {
             self.tool_details.appendAssumeCapacity(detail);

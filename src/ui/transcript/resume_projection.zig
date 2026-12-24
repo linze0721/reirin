@@ -500,6 +500,7 @@ pub const ResumeProjection = struct {
         std.debug.assert(target.pending_resume_source == null);
 
         std.mem.swap(@TypeOf(target.entries), &target.entries, &self.runtime.entries);
+        target.transcript_render_index.invalidate();
         std.mem.swap(@TypeOf(target.tool_details), &target.tool_details, &self.runtime.tool_details);
         std.mem.swap(
             @TypeOf(target.folded_command_blocks),
