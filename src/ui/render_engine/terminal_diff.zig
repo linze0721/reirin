@@ -77,15 +77,13 @@ pub const FrameScratch = struct {
     target: ?vt_emulator.Grid = null,
     /// Terminal state after planned movement (diff baseline).
     post_movement: ?vt_emulator.Grid = null,
-    /// Simulated terminal used to attribute scroll rows in the wire frame.
-    attribution: ?vt_emulator.Grid = null,
-    /// Retired authoritative shadow; becomes the next fed shadow.
+    /// Retired authoritative shadow; reused for scroll attribution and becomes the next fed shadow.
     spare_shadow: ?vt_emulator.Grid = null,
     wire: std.ArrayList(u8) = .empty,
     surface_cells: std.ArrayList(frame_surface.FrameCell) = .empty,
 
     pub fn deinit(self: *FrameScratch, alloc: Allocator) void {
-        inline for (.{ &self.target, &self.post_movement, &self.attribution, &self.spare_shadow }) |slot| {
+        inline for (.{ &self.target, &self.post_movement, &self.spare_shadow }) |slot| {
             if (slot.*) |*grid| grid.deinit();
         }
         self.wire.deinit(alloc);
@@ -332,6 +330,16 @@ const ScrollAttributionBucket = enum {
     paint_tail,
 };
 
+const ScrollAttributionResult = struct {
+    attribution: FrameScrollAttribution = .{},
+    simulated: ?vt_emulator.Grid = null,
+};
+
+const ShadowCommitTestStats = struct {
+    shadow_clones: usize = 0,
+    wire_frame_bytes_emulated: usize = 0,
+};
+
 const ShadowTestFault = enum {
     none,
     normal_clone_feed,
@@ -341,6 +349,7 @@ const ShadowTestFault = enum {
 };
 
 var shadow_test_fault: if (builtin.is_test) ShadowTestFault else void = if (builtin.is_test) .none else {};
+var shadow_commit_test_stats: if (builtin.is_test) ShadowCommitTestStats else void = if (builtin.is_test) .{} else {};
 
 pub fn flushFrame(input: FrameCommitInput) !FrameCommitResult {
     try input.surface.plan.validate();
@@ -470,7 +479,8 @@ pub fn flushFrame(input: FrameCommitInput) !FrameCommitResult {
     const wire_frame_bytes = wire_frame.written();
     const document_append_range = movement.documentAppendWireRange(prefix_len);
     const frame_movement_segments = FrameMovementSegments.fromPreparedMovement(prefix_len, movement.*);
-    const complete_scroll_attribution = try validateFrameScrollAttribution(
+    const spare_slot: ?*?vt_emulator.Grid = if (input.scratch) |scratch| &scratch.spare_shadow else null;
+    const validated_scroll = try validateFrameScrollAttribution(
         alloc,
         input.previous,
         target.cols,
@@ -478,8 +488,13 @@ pub fn flushFrame(input: FrameCommitInput) !FrameCommitResult {
         wire_frame_bytes,
         frame_movement_segments,
         movement.scroll_rows,
-        if (input.scratch) |scratch| &scratch.attribution else null,
+        spare_slot,
+        true,
     );
+    const complete_scroll_attribution = validated_scroll.attribution;
+    var fed_shadow = validated_scroll.simulated.?;
+    var fed_shadow_initialized = true;
+    defer if (fed_shadow_initialized) returnScratchGrid(spare_slot, &fed_shadow);
 
     const sink_result = input.sink.write_frame(input.sink.ctx, input.metrics, wire_frame_bytes);
     const accepted_write = try acceptedFrameWrite(
@@ -518,18 +533,9 @@ pub fn flushFrame(input: FrameCommitInput) !FrameCommitResult {
         },
     }
 
-    const spare_slot: ?*?vt_emulator.Grid = if (input.scratch) |scratch| &scratch.spare_shadow else null;
-    var fed_shadow = cloneAuthoritativeShadowInto(alloc, spare_slot, input.previous, target.cols, target.rows) catch |err| {
-        return shadowFeedFailedWithRepair(input, changed_cells, full_repaint, scroll_commit, accepted_write, err);
-    };
-    var fed_shadow_initialized = true;
-    defer if (fed_shadow_initialized) returnScratchGrid(spare_slot, &fed_shadow);
     if (consumeShadowTestFault(.normal_clone_feed)) {
         return shadowFeedFailedWithRepair(input, changed_cells, full_repaint, scroll_commit, accepted_write, error.TestShadowFeedFailure);
     }
-    fed_shadow.feed(wire_frame_bytes) catch |err| {
-        return shadowFeedFailedWithRepair(input, changed_cells, full_repaint, scroll_commit, accepted_write, err);
-    };
     if (consumeShadowTestFault(.normal_clone_invalid)) fed_shadow.defer_sync_updates = true;
 
     if (!authoritativeShadowHasSteadyState(fed_shadow, previous_for_diff.autowrap, target.cursor_visible)) {
@@ -755,7 +761,7 @@ fn acceptedFrameWrite(
     const scroll_attribution = if (complete_scroll_attribution != null and accepted_bytes == wire_frame.len)
         complete_scroll_attribution.?
     else
-        try attributeTerminalScrollRowsWithScratch(
+        (try attributeTerminalScrollRowsWithScratch(
             alloc,
             null,
             authoritative,
@@ -764,7 +770,8 @@ fn acceptedFrameWrite(
             wire_frame,
             accepted_bytes,
             frame_movement_segments,
-        );
+            false,
+        )).attribution;
     return .{
         .accepted_bytes = accepted_bytes,
         .applied_scroll_rows = scroll_attribution.totalScrollRows(),
@@ -783,8 +790,9 @@ fn validateFrameScrollAttribution(
     frame_movement_segments: FrameMovementSegments,
     movement_rows: frame_scroll_plan.TerminalMovementRows,
     scratch_slot: ?*?vt_emulator.Grid,
-) !FrameScrollAttribution {
-    const attribution = try attributeTerminalScrollRowsWithScratch(
+    retain_simulated: bool,
+) !ScrollAttributionResult {
+    var result = try attributeTerminalScrollRowsWithScratch(
         alloc,
         scratch_slot,
         authoritative,
@@ -793,7 +801,10 @@ fn validateFrameScrollAttribution(
         wire_frame,
         wire_frame.len,
         frame_movement_segments,
+        retain_simulated,
     );
+    errdefer if (result.simulated) |*simulated| returnScratchGrid(scratch_slot, simulated);
+    const attribution = result.attribution;
     if (attribution.neutralScrollRows() != 0 or
         attribution.document_append_scroll_rows != movement_rows.materialized_scroll_rows or
         attribution.alignment_scroll_rows != movement_rows.alignment_scroll_rows or
@@ -801,7 +812,7 @@ fn validateFrameScrollAttribution(
     {
         return error.InvalidFrameScrollPlan;
     }
-    return attribution;
+    return result;
 }
 
 fn attributeTerminalScrollRowsWithScratch(
@@ -813,29 +824,41 @@ fn attributeTerminalScrollRowsWithScratch(
     wire_frame: []const u8,
     accepted_len: usize,
     frame_movement_segments: FrameMovementSegments,
-) !FrameScrollAttribution {
-    if (accepted_len == 0) return .{};
+    retain_simulated: bool,
+) !ScrollAttributionResult {
+    if (accepted_len == 0 and !retain_simulated) return .{};
     var simulated = try cloneAuthoritativeShadowInto(alloc, scratch_slot, authoritative, target_cols, target_rows);
-    defer returnScratchGrid(scratch_slot, &simulated);
+    var return_simulated = true;
+    defer if (return_simulated) returnScratchGrid(scratch_slot, &simulated);
     var attribution: FrameScrollAttribution = .{};
     var cursor: usize = 0;
 
-    const movement_segments = [_]struct { segment: TerminalMovementSegment, bucket: ScrollAttributionBucket }{
-        .{ .segment = frame_movement_segments.document_append, .bucket = .document_append },
-        .{ .segment = frame_movement_segments.alignment_scroll, .bucket = .alignment_scroll },
-    };
-    for (movement_segments) |entry| {
-        if (!entry.segment.hasBytes()) continue;
-        const segment_start = @min(entry.segment.start, accepted_len);
-        try feedNeutralAttributionRange(&simulated, wire_frame, cursor, segment_start, frame_movement_segments, &attribution);
-        cursor = segment_start;
-        const segment_end = @min(entry.segment.end, accepted_len);
-        try feedAttributionRange(&simulated, wire_frame, cursor, segment_end, entry.bucket, &attribution);
-        cursor = segment_end;
+    if (accepted_len > 0) {
+        const movement_segments = [_]struct { segment: TerminalMovementSegment, bucket: ScrollAttributionBucket }{
+            .{ .segment = frame_movement_segments.document_append, .bucket = .document_append },
+            .{ .segment = frame_movement_segments.alignment_scroll, .bucket = .alignment_scroll },
+        };
+        for (movement_segments) |entry| {
+            if (!entry.segment.hasBytes()) continue;
+            const segment_start = @min(entry.segment.start, accepted_len);
+            try feedNeutralAttributionRange(&simulated, wire_frame, cursor, segment_start, frame_movement_segments, &attribution);
+            cursor = segment_start;
+            const segment_end = @min(entry.segment.end, accepted_len);
+            try feedAttributionRange(&simulated, wire_frame, cursor, segment_end, entry.bucket, &attribution);
+            cursor = segment_end;
+        }
+
+        try feedNeutralAttributionRange(&simulated, wire_frame, cursor, accepted_len, frame_movement_segments, &attribution);
     }
 
-    try feedNeutralAttributionRange(&simulated, wire_frame, cursor, accepted_len, frame_movement_segments, &attribution);
-    return attribution;
+    if (retain_simulated) {
+        return_simulated = false;
+        return .{
+            .attribution = attribution,
+            .simulated = simulated,
+        };
+    }
+    return .{ .attribution = attribution };
 }
 
 fn feedNeutralAttributionRange(
@@ -871,6 +894,7 @@ fn feedAttributionRange(
     attribution: *FrameScrollAttribution,
 ) !void {
     if (end <= start) return;
+    if (builtin.is_test) shadow_commit_test_stats.wire_frame_bytes_emulated += end - start;
     var stats: vt_emulator.FeedStats = .{};
     try simulated.feedWithStats(wire_frame[start..end], &stats);
     switch (bucket) {
@@ -915,6 +939,7 @@ fn cloneAuthoritativeShadowInto(
     target_cols: u16,
     target_rows: u16,
 ) !vt_emulator.Grid {
+    if (builtin.is_test) shadow_commit_test_stats.shadow_clones += 1;
     const storage = slot orelse return cloneAuthoritativeShadow(alloc, authoritative, target_cols, target_rows);
     var next = storage.* orelse try vt_emulator.Grid.init(alloc, authoritative.cols, authoritative.rows);
     storage.* = null;
@@ -2987,7 +3012,7 @@ test "frame scroll attribution rejects repaint tail scroll rows" {
     };
     try std.testing.expectError(
         error.InvalidFrameScrollPlan,
-        validateFrameScrollAttribution(std.testing.allocator, &previous, 8, 4, "\x1b[4;1H\n", .{}, no_movement, null),
+        validateFrameScrollAttribution(std.testing.allocator, &previous, 8, 4, "\x1b[4;1H\n", .{}, no_movement, null, false),
     );
 }
 
@@ -3487,4 +3512,122 @@ test "flushFrame accepted scroll repair preserves DECAWM off after successful co
     const retry = try flush_test_frame(&previous, &retry_sink, .{});
     try std.testing.expectEqual(ShadowCommitState.committed, retry.shadow_state);
     try std.testing.expect(authoritativeShadowHasSteadyState(previous, false, true));
+}
+
+test "flushFrame clones and emulates the shadow grid once per normal commit" {
+    const alloc = std.testing.allocator;
+    inline for (.{ true, false }) |use_scratch| {
+        var previous = try vt_emulator.Grid.init(alloc, 8, 4);
+        defer previous.deinit();
+        var scratch: FrameScratch = .{};
+        defer scratch.deinit(alloc);
+        const maybe_scratch: ?*FrameScratch = if (use_scratch) &scratch else null;
+        const plan = testPlan();
+
+        var sink = TestSink{};
+        defer sink.deinit(alloc);
+        var metrics: Metrics = .{};
+
+        var movement = try prepareTerminalMovementWithScratch(
+            alloc,
+            maybe_scratch,
+            &previous,
+            .{},
+            0,
+            0,
+            plan.layout.cols,
+            plan.layout.rows,
+            0,
+            .none,
+            .none,
+            &.{},
+        );
+        defer movement.deinit(alloc);
+
+        var surface = try frame_surface.FrameSurface.initFromShadowReusing(
+            alloc,
+            plan,
+            movement.post_movement,
+            if (maybe_scratch) |value| &value.surface_cells else null,
+        );
+        defer surface.deinit();
+        _ = try surface.writeAnsiBand(plan.transcript_band.top, 1, "hello", .transcript, .same_owner);
+        _ = try surface.writeAnsiBand(plan.footer_band.top, 1, ">", .footer, .same_owner);
+        surface.cursor_target = .{ .row = plan.footer_band.top, .col = 2, .visible = true };
+
+        shadow_commit_test_stats = .{};
+        defer shadow_commit_test_stats = .{};
+
+        const result = try flushFrame(.{
+            .previous = &previous,
+            .surface = &surface,
+            .repaint_window = paint_plan.FrameRepaintWindow.fromPlan(plan, .{ .include_transcript = true }),
+            .synchronized_update = plan.synchronized_update,
+            .scroll_plan = frame_scroll_plan.FrameScrollPlan.none(plan.layout.rows, 1),
+            .prepared_movement = &movement,
+            .sink = sink.frameSink(),
+            .metrics = &metrics,
+            .scratch = maybe_scratch,
+        });
+
+        try std.testing.expect(result.is_committed());
+        try std.testing.expect(result.bytes_written > 0);
+        try std.testing.expectEqual(@as(usize, 1), shadow_commit_test_stats.shadow_clones);
+        try std.testing.expectEqual(result.bytes_written, shadow_commit_test_stats.wire_frame_bytes_emulated);
+        try std.testing.expect(authoritativeShadowHasSteadyState(previous, true, true));
+
+        var row: std.ArrayList(u8) = .empty;
+        defer row.deinit(alloc);
+        try previous.rowTextTrimmed(plan.transcript_band.top, &row);
+        try std.testing.expectEqualStrings("hello", row.items);
+        if (use_scratch) {
+            try std.testing.expect(scratch.spare_shadow != null);
+        }
+    }
+}
+
+test "validateFrameScrollAttribution retains empty-wire grid and returns scratch grid on error" {
+    const alloc = std.testing.allocator;
+    var previous = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer previous.deinit();
+    try previous.feed("\x1b[1;1Hseed");
+
+    var scratch: FrameScratch = .{};
+    defer scratch.deinit(alloc);
+
+    const no_movement: frame_scroll_plan.TerminalMovementRows = .{
+        .planned_scroll_rows = 0,
+        .materialized_scroll_rows = 0,
+        .alignment_scroll_rows = 0,
+        .expected_scroll_rows = 0,
+    };
+
+    {
+        const empty_result = try validateFrameScrollAttribution(
+            alloc,
+            &previous,
+            8,
+            4,
+            "",
+            .{},
+            no_movement,
+            &scratch.spare_shadow,
+            true,
+        );
+        var retained = empty_result.simulated.?;
+        defer returnScratchGrid(&scratch.spare_shadow, &retained);
+        try std.testing.expectEqual(@as(u16, 8), retained.cols);
+        try std.testing.expectEqual(@as(u16, 4), retained.rows);
+        var row: std.ArrayList(u8) = .empty;
+        defer row.deinit(alloc);
+        try retained.rowTextTrimmed(1, &row);
+        try std.testing.expectEqualStrings("seed", row.items);
+    }
+    try std.testing.expect(scratch.spare_shadow != null);
+
+    try std.testing.expectError(
+        error.InvalidFrameScrollPlan,
+        validateFrameScrollAttribution(alloc, &previous, 8, 4, "\x1b[4;1H\n", .{}, no_movement, &scratch.spare_shadow, true),
+    );
+    try std.testing.expect(scratch.spare_shadow != null);
 }
