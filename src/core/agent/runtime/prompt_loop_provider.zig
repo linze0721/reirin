@@ -181,7 +181,7 @@ pub fn Phases(comptime Support: type) type {
                 if (retain_review_scope and t.config.origin == .root and t.lifecycle.scope.kind != .subagent) {
                     // Optional review evidence never fails the root request; the
                     // review falls back to changed files when no snapshot exists.
-                    t.agent.retainReviewScope(t.deps.agent_stream_provider, model_request.credential, model_request.session_id, a.request_data) catch |err| {
+                    t.agent.retainReviewScope(t.deps.agent_stream_provider, model_request.credential, model_request.session_id, a.request_data, assembly_obs.fingerprint) catch |err| {
                         otel.log(.warn, "agent", s.step_ctx, "review scope retention failed err={s}", .{@errorName(err)});
                         t.agent.clearReviewScope();
                     };
