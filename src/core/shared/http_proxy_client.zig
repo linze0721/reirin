@@ -44,9 +44,6 @@ ca_bundle: if (disable_tls) void else std.crypto.Certificate.Bundle = if (disabl
 /// When true, TLS certificate verification reads the process-wide cached system
 /// CA bundle instead of rescanning `/etc/ssl/certs` on every client instance.
 use_shared_ca_bundle: bool = false,
-/// Last underlying TLS handshake error name when TLS handshake failed;
-/// comptime slice with static lifetime.
-last_tls_error: ?[]const u8 = null,
 /// Used both for the reader and writer buffers.
 tls_buffer_size: if (disable_tls) u0 else usize = if (disable_tls) 0 else TlsClient.min_buffer_len,
 /// If non-null, ssl secrets are logged to a stream. Creating such a stream
@@ -87,13 +84,35 @@ pub const ConnectionPool = struct {
     free: std.DoublyLinkedList = .{},
     free_len: usize = 0,
     free_size: usize = 32,
+    /// Idle connections older than this bound are evicted before reuse.
+    /// Null disables TTL-based eviction.
+    idle_ttl_ns: ?i96 = 60 * std.time.ns_per_s,
 
     /// The criteria for a connection to be considered a match.
     pub const Criteria = struct {
         host: HostName,
         port: u16,
         protocol: Protocol,
+        proxy: []const u8 = "",
     };
+
+    fn isExpired(pool: *const ConnectionPool, connection: *const Connection, now: Io.Clock.Timestamp) bool {
+        const ttl_ns = pool.idle_ttl_ns orelse return false;
+        const since = connection.idle_since orelse return false;
+        return (now.raw.toNanoseconds() - since.raw.toNanoseconds()) >= ttl_ns;
+    }
+
+    fn evictExpiredUnsafe(pool: *ConnectionPool, io: Io, now: Io.Clock.Timestamp) void {
+        if (pool.idle_ttl_ns == null) return;
+        // `free` is LRU-ordered: oldest idle connections sit at `first`.
+        while (pool.free.first) |node| {
+            const connection: *Connection = @alignCast(@fieldParentPtr("pool_node", node));
+            if (!pool.isExpired(connection, now)) break;
+            pool.free.remove(node);
+            pool.free_len -= 1;
+            connection.destroy(io);
+        }
+    }
 
     /// Finds and acquires a connection from the connection pool matching the criteria.
     /// If no connection is found, null is returned.
@@ -103,16 +122,23 @@ pub const ConnectionPool = struct {
         pool.mutex.lockUncancelable(io);
         defer pool.mutex.unlock(io);
 
+        if (pool.idle_ttl_ns != null) {
+            pool.evictExpiredUnsafe(io, Io.Clock.Timestamp.now(io, .awake));
+        }
+
         var next = pool.free.last;
         while (next) |node| : (next = node.prev) {
             const connection: *Connection = @alignCast(@fieldParentPtr("pool_node", node));
             if (connection.protocol != criteria.protocol) continue;
             if (connection.port != criteria.port) continue;
+            if (!mem.eql(u8, connection.proxy(), criteria.proxy)) continue;
 
             // Domain names are case-insensitive (RFC 5890, Section 2.3.2.4)
             if (!connection.host().eql(criteria.host)) continue;
 
             pool.acquireUnsafe(connection);
+            connection.reused = true;
+            connection.idle_since = null;
             return connection;
         }
 
@@ -139,6 +165,9 @@ pub const ConnectionPool = struct {
 
         if (connection.closing or pool.free_size == 0) return connection.destroy(io);
 
+        const now = if (pool.idle_ttl_ns != null) Io.Clock.Timestamp.now(io, .awake) else null;
+        if (now) |ts| pool.evictExpiredUnsafe(io, ts);
+
         if (pool.free_len >= pool.free_size) {
             const popped: *Connection = @alignCast(@fieldParentPtr("pool_node", pool.free.popFirst().?));
             pool.free_len -= 1;
@@ -146,9 +175,33 @@ pub const ConnectionPool = struct {
             popped.destroy(io);
         }
 
+        connection.idle_since = now;
         pool.free.append(&connection.pool_node);
 
         pool.free_len += 1;
+    }
+
+    /// Closes all currently idle connections while keeping the pool usable.
+    ///
+    /// Threadsafe.
+    pub fn drainIdle(pool: *ConnectionPool, io: Io) void {
+        pool.mutex.lockUncancelable(io);
+        defer pool.mutex.unlock(io);
+
+        while (pool.free.popFirst()) |node| {
+            const connection: *Connection = @alignCast(@fieldParentPtr("pool_node", node));
+            pool.free_len -= 1;
+            connection.destroy(io);
+        }
+    }
+
+    /// Returns the number of currently idle connections in the pool.
+    ///
+    /// Threadsafe.
+    pub fn idleCount(pool: *ConnectionPool, io: Io) usize {
+        pool.mutex.lockUncancelable(io);
+        defer pool.mutex.unlock(io);
+        return pool.free_len;
     }
 
     /// Adds a newly created node to the pool of used connections. This function is threadsafe.
@@ -219,7 +272,10 @@ pub const Connection = struct {
     pool_node: std.DoublyLinkedList.Node,
     port: u16,
     host_len: u8,
+    proxy_len: u32 = 0,
     closing: bool,
+    reused: bool = false,
+    idle_since: ?Io.Clock.Timestamp = null,
     protocol: Protocol,
 
     const Plain = struct {
@@ -229,18 +285,21 @@ pub const Connection = struct {
             client: *Client,
             remote_host: HostName,
             port: u16,
+            proxy_route: []const u8,
             stream: Io.net.Stream,
         ) error{OutOfMemory}!*Plain {
             const io = client.io;
             const gpa = client.allocator;
-            const alloc_len = allocLen(client, remote_host.bytes.len);
+            const alloc_len = allocLen(client, remote_host.bytes.len, proxy_route.len);
             const base = try gpa.alignedAlloc(u8, .of(Plain), alloc_len);
             errdefer gpa.free(base);
             const host_buffer = base[@sizeOf(Plain)..][0..remote_host.bytes.len];
-            const socket_read_buffer = host_buffer.ptr[host_buffer.len..][0..client.read_buffer_size];
+            const proxy_buffer = host_buffer.ptr[host_buffer.len..][0..proxy_route.len];
+            const socket_read_buffer = proxy_buffer.ptr[proxy_buffer.len..][0..client.read_buffer_size];
             const socket_write_buffer = socket_read_buffer.ptr[socket_read_buffer.len..][0..client.write_buffer_size];
             assert(base.ptr + alloc_len == socket_write_buffer.ptr + socket_write_buffer.len);
             @memcpy(host_buffer, remote_host.bytes);
+            @memcpy(proxy_buffer, proxy_route);
             const plain: *Plain = @ptrCast(base);
             plain.* = .{
                 .connection = .{
@@ -250,6 +309,7 @@ pub const Connection = struct {
                     .pool_node = .{},
                     .port = port,
                     .host_len = @intCast(remote_host.bytes.len),
+                    .proxy_len = @intCast(proxy_route.len),
                     .closing = false,
                     .protocol = .plain,
                 },
@@ -261,16 +321,21 @@ pub const Connection = struct {
             const c = &plain.connection;
             const gpa = c.client.allocator;
             const base: [*]align(@alignOf(Plain)) u8 = @ptrCast(plain);
-            gpa.free(base[0..allocLen(c.client, c.host_len)]);
+            gpa.free(base[0..allocLen(c.client, c.host_len, c.proxy_len)]);
         }
 
-        fn allocLen(client: *Client, host_len: usize) usize {
-            return @sizeOf(Plain) + host_len + client.read_buffer_size + client.write_buffer_size;
+        fn allocLen(client: *Client, host_len: usize, proxy_len: usize) usize {
+            return @sizeOf(Plain) + host_len + proxy_len + client.read_buffer_size + client.write_buffer_size;
         }
 
         fn host(plain: *Plain) HostName {
             const base: [*]u8 = @ptrCast(plain);
             return .{ .bytes = base[@sizeOf(Plain)..][0..plain.connection.host_len] };
+        }
+
+        fn proxy(plain: *Plain) []const u8 {
+            const base: [*]u8 = @ptrCast(plain);
+            return base[@sizeOf(Plain) + @as(usize, plain.connection.host_len) ..][0..plain.connection.proxy_len];
         }
     };
 
@@ -283,24 +348,27 @@ pub const Connection = struct {
             client: *Client,
             remote_host: HostName,
             port: u16,
+            proxy_route: []const u8,
             stream: Io.net.Stream,
         ) !*Tls {
             const io = client.io;
             const gpa = client.allocator;
-            const alloc_len = allocLen(client, remote_host.bytes.len);
+            const alloc_len = allocLen(client, remote_host.bytes.len, proxy_route.len);
             const base = try gpa.alignedAlloc(u8, .of(Tls), alloc_len);
             errdefer gpa.free(base);
             const host_buffer = base[@sizeOf(Tls)..][0..remote_host.bytes.len];
+            const proxy_buffer = host_buffer.ptr[host_buffer.len..][0..proxy_route.len];
             // The TLS client wants enough buffer for the max encrypted frame
             // size, and the HTTP body reader wants enough buffer for the
             // entire HTTP header. This means we need a combined upper bound.
             const tls_read_buffer_len = client.tls_buffer_size + client.read_buffer_size;
-            const tls_read_buffer = host_buffer.ptr[host_buffer.len..][0..tls_read_buffer_len];
+            const tls_read_buffer = proxy_buffer.ptr[proxy_buffer.len..][0..tls_read_buffer_len];
             const tls_write_buffer = tls_read_buffer.ptr[tls_read_buffer.len..][0..client.tls_buffer_size];
             const socket_write_buffer = tls_write_buffer.ptr[tls_write_buffer.len..][0..client.write_buffer_size];
             const socket_read_buffer = socket_write_buffer.ptr[socket_write_buffer.len..][0..client.tls_buffer_size];
             assert(base.ptr + alloc_len == socket_read_buffer.ptr + socket_read_buffer.len);
             @memcpy(host_buffer, remote_host.bytes);
+            @memcpy(proxy_buffer, proxy_route);
             const tls: *Tls = @ptrCast(base);
             var random_buffer: [TlsClient.Options.entropy_len]u8 = undefined;
             io.random(&random_buffer);
@@ -313,6 +381,7 @@ pub const Connection = struct {
                     .pool_node = .{},
                     .port = port,
                     .host_len = @intCast(remote_host.bytes.len),
+                    .proxy_len = @intCast(proxy_route.len),
                     .closing = false,
                     .protocol = .tls,
                 },
@@ -363,18 +432,23 @@ pub const Connection = struct {
             const c = &tls.connection;
             const gpa = c.client.allocator;
             const base: [*]align(@alignOf(Tls)) u8 = @ptrCast(tls);
-            gpa.free(base[0..allocLen(c.client, c.host_len)]);
+            gpa.free(base[0..allocLen(c.client, c.host_len, c.proxy_len)]);
         }
 
-        fn allocLen(client: *Client, host_len: usize) usize {
+        fn allocLen(client: *Client, host_len: usize, proxy_len: usize) usize {
             const tls_read_buffer_len = client.tls_buffer_size + client.read_buffer_size;
-            return @sizeOf(Tls) + host_len + tls_read_buffer_len + client.tls_buffer_size +
+            return @sizeOf(Tls) + host_len + proxy_len + tls_read_buffer_len + client.tls_buffer_size +
                 client.write_buffer_size + client.tls_buffer_size;
         }
 
         fn host(tls: *Tls) HostName {
             const base: [*]u8 = @ptrCast(tls);
             return .{ .bytes = base[@sizeOf(Tls)..][0..tls.connection.host_len] };
+        }
+
+        fn proxy(tls: *Tls) []const u8 {
+            const base: [*]u8 = @ptrCast(tls);
+            return base[@sizeOf(Tls) + @as(usize, tls.connection.host_len) ..][0..tls.connection.proxy_len];
         }
     };
 
@@ -403,6 +477,20 @@ pub const Connection = struct {
             .plain => {
                 const plain: *Plain = @alignCast(@fieldParentPtr("connection", c));
                 return plain.host();
+            },
+        };
+    }
+
+    pub fn proxy(c: *Connection) []const u8 {
+        return switch (c.protocol) {
+            .tls => {
+                if (disable_tls) unreachable;
+                const tls: *Tls = @alignCast(@fieldParentPtr("connection", c));
+                return tls.proxy();
+            },
+            .plain => {
+                const plain: *Plain = @alignCast(@fieldParentPtr("connection", c));
+                return plain.proxy();
             },
         };
     }
@@ -1224,18 +1312,35 @@ fn classifyTlsCreateError(err: anyerror) ConnectError {
     };
 }
 
-/// Reuses a connection matching `host` and `port`. This function is threadsafe.
-pub fn connect(client: *Client, host: HostName, port: u16, protocol: Protocol) ConnectError!*Connection {
-    const io = client.io;
+const ConnectOptions = struct {
+    reuse_connection: bool = true,
+    tls_error: ?*?[]const u8 = null,
+};
 
-    if (client.connection_pool.findConnection(io, .{
-        .host = host,
-        .port = port,
-        .protocol = protocol,
-    })) |conn| return conn;
+/// Reuses a connection matching `host`, `port`, `protocol`, and effective proxy route.
+/// This function is threadsafe.
+pub fn connect(client: *Client, host: HostName, port: u16, protocol: Protocol) ConnectError!*Connection {
+    return client.connectWithOptions(host, port, protocol, .{});
+}
+
+fn connectWithOptions(client: *Client, host: HostName, port: u16, protocol: Protocol, options: ConnectOptions) ConnectError!*Connection {
+    const io = client.io;
+    if (options.tls_error) |slot| slot.* = null;
+
+    const env = client.proxy_environment orelse proxy_support.captureEnvironment();
+    const proxy_route = env.selected(protocol == .tls, host.bytes, port) orelse "";
+
+    if (options.reuse_connection) {
+        if (client.connection_pool.findConnection(io, .{
+            .host = host,
+            .port = port,
+            .protocol = protocol,
+            .proxy = proxy_route,
+        })) |conn| return conn;
+    }
 
     // reirin: CONNECT first; the unchanged TLS branch below authenticates the origin.
-    const proxied_stream = try (client.proxy_environment orelse proxy_support.captureEnvironment()).connect(client.allocator, io, host.bytes, host.bytes, port, protocol == .tls);
+    const proxied_stream = try env.connect(client.allocator, io, host.bytes, host.bytes, port, protocol == .tls);
     if (proxied_stream == null and protocol == .tls) {
         if (disable_tls) return error.TlsInitializationFailed;
         var scratch = std.heap.stackFallback(16 * @sizeOf(std.Io.net.IpAddress), client.allocator);
@@ -1249,7 +1354,7 @@ pub fn connect(client: *Client, host: HostName, port: u16, protocol: Protocol) C
         while (attempt < max_tls_attempts and remaining_len > 0) : (attempt += 1) {
             const connected = try tcp_connect.connectAddresses(io, resolved[0..remaining_len]);
             var stream = connected.stream;
-            const tc = Connection.Tls.create(client, host, port, stream) catch |err| switch (err) {
+            const tc = Connection.Tls.create(client, host, port, proxy_route, stream) catch |err| switch (err) {
                 error.OutOfMemory => |e| {
                     stream.close(io);
                     return e;
@@ -1263,7 +1368,7 @@ pub fn connect(client: *Client, host: HostName, port: u16, protocol: Protocol) C
                     return e;
                 },
                 else => {
-                    client.last_tls_error = @errorName(err);
+                    if (options.tls_error) |slot| slot.* = @errorName(err);
                     last_err = classifyTlsCreateError(err);
                     stream.close(io);
                     tcp_connect.markTlsFailed(io, connected.address);
@@ -1292,12 +1397,12 @@ pub fn connect(client: *Client, host: HostName, port: u16, protocol: Protocol) C
     switch (protocol) {
         .tls => {
             if (disable_tls) return error.TlsInitializationFailed;
-            const tc = Connection.Tls.create(client, host, port, stream) catch |err| switch (err) {
+            const tc = Connection.Tls.create(client, host, port, proxy_route, stream) catch |err| switch (err) {
                 error.OutOfMemory => |e| return e,
                 error.Unexpected => |e| return e,
                 error.Canceled => |e| return e,
                 else => {
-                    client.last_tls_error = @errorName(err);
+                    if (options.tls_error) |slot| slot.* = @errorName(err);
                     return classifyTlsCreateError(err);
                 },
             };
@@ -1305,7 +1410,7 @@ pub fn connect(client: *Client, host: HostName, port: u16, protocol: Protocol) C
             return &tc.connection;
         },
         .plain => {
-            const pc = try Connection.Plain.create(client, host, port, stream);
+            const pc = try Connection.Plain.create(client, host, port, proxy_route, stream);
             client.connection_pool.addUsed(io, &pc.connection);
             return &pc.connection;
         },
@@ -1343,6 +1448,13 @@ pub const RequestOptions = struct {
 
     /// Must be an already acquired connection.
     connection: ?*Connection = null,
+
+    /// When false, bypasses idle pooled connections and opens a fresh socket.
+    reuse_connection: bool = true,
+
+    /// Optional per-request output slot populated with the underlying TLS
+    /// handshake error name (static lifetime) when TLS handshake fails.
+    tls_error: ?*?[]const u8 = null,
 
     /// Standard headers that have default, but overridable, behavior.
     headers: Request.Headers = .{},
@@ -1429,7 +1541,10 @@ pub fn request(
     const connection = options.connection orelse c: {
         var host_name_buffer: [HostName.max_len]u8 = undefined;
         const host_name = try uri.getHost(&host_name_buffer);
-        break :c try client.connect(host_name, uriPort(uri, protocol), protocol);
+        break :c try client.connectWithOptions(host_name, uriPort(uri, protocol), protocol, .{
+            .reuse_connection = options.reuse_connection,
+            .tls_error = options.tls_error,
+        });
     };
 
     return .{
@@ -1592,8 +1707,9 @@ test "direct TLS handshake distinguishes truncated EOF and close_notify from fat
         };
         defer client.deinit();
 
-        try testing.expectError(case.expected_err, client.request(.GET, uri, .{ .keep_alive = false }));
-        try testing.expectEqualStrings(case.expected_detail, client.last_tls_error orelse "");
+        var tls_err: ?[]const u8 = null;
+        try testing.expectError(case.expected_err, client.request(.GET, uri, .{ .keep_alive = false, .tls_error = &tls_err }));
+        try testing.expectEqualStrings(case.expected_detail, tls_err orelse "");
     }
 }
 
@@ -1617,6 +1733,248 @@ test "proxied TLS handshake preserves TlsConnectionTruncated on tunnel EOF" {
     };
     defer client.deinit();
 
-    try testing.expectError(error.TlsConnectionTruncated, client.request(.GET, uri, .{ .keep_alive = false }));
-    try testing.expectEqualStrings("TlsConnectionTruncated", client.last_tls_error orelse "");
+    var tls_err: ?[]const u8 = null;
+    try testing.expectError(error.TlsConnectionTruncated, client.request(.GET, uri, .{ .keep_alive = false, .tls_error = &tls_err }));
+    try testing.expectEqualStrings("TlsConnectionTruncated", tls_err orelse "");
+}
+
+const MultiAcceptTlsServer = struct {
+    server: Io.net.Server,
+    io: Io,
+    reply: []const u8,
+    expected_accepts: usize,
+    thread: ?std.Thread = null,
+
+    fn start(self: *MultiAcceptTlsServer, io: Io, reply: []const u8, expected_accepts: usize) !void {
+        const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
+        self.* = .{
+            .server = try addr.listen(io, .{ .reuse_address = true }),
+            .io = io,
+            .reply = reply,
+            .expected_accepts = expected_accepts,
+        };
+        errdefer self.server.deinit(io);
+        self.thread = try std.Thread.spawn(.{}, run, .{self});
+    }
+
+    fn run(self: *MultiAcceptTlsServer) void {
+        var i: usize = 0;
+        while (i < self.expected_accepts) : (i += 1) {
+            const connection = self.server.accept(self.io) catch return;
+            defer connection.close(self.io);
+            var tls_read_buf: [2048]u8 = undefined;
+            var tls_reader = connection.reader(self.io, &tls_read_buf);
+            const record_hdr = tls_reader.interface.take(5) catch continue;
+            const record_len = mem.readInt(u16, record_hdr[3..5], .big);
+            tls_reader.interface.discardAll(record_len) catch {};
+            if (self.reply.len > 0) {
+                var write_buf: [64]u8 = undefined;
+                var writer = connection.writer(self.io, &write_buf);
+                writer.interface.writeAll(self.reply) catch continue;
+                writer.interface.flush() catch continue;
+            }
+        }
+    }
+
+    fn port(self: *const MultiAcceptTlsServer) u16 {
+        return self.server.socket.address.getPort();
+    }
+
+    fn deinit(self: *MultiAcceptTlsServer) void {
+        if (self.thread) |thread| thread.join();
+        self.thread = null;
+        self.server.deinit(self.io);
+    }
+};
+
+test "concurrent TLS handshakes report per-request errors without racing" {
+    try test_tier.requireSlow();
+    if (disable_tls) return;
+    const io = testing.io;
+    const per_server: usize = 4;
+
+    var truncated_server: MultiAcceptTlsServer = undefined;
+    try truncated_server.start(io, "\x15\x03\x03\x00\x02\x01\x00", per_server);
+    defer truncated_server.deinit();
+
+    var alert_server: MultiAcceptTlsServer = undefined;
+    try alert_server.start(io, "\x15\x03\x03\x00\x02\x02\x28", per_server);
+    defer alert_server.deinit();
+
+    var client: Client = .{
+        .allocator = testing.allocator,
+        .io = io,
+        .proxy_environment = .{},
+        .now = .{ .nanoseconds = 1_700_000_000 * std.time.ns_per_s },
+    };
+    defer client.deinit();
+
+    const Worker = struct {
+        client: *Client,
+        port: u16,
+        expected_err: ConnectError,
+        expected_detail: []const u8,
+        failed: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            var url_buf: [64]u8 = undefined;
+            const url = std.fmt.bufPrint(&url_buf, "https://127.0.0.1:{d}/v1/test", .{self.port}) catch {
+                self.failed.store(true, .seq_cst);
+                return;
+            };
+            const uri = Uri.parse(url) catch {
+                self.failed.store(true, .seq_cst);
+                return;
+            };
+            var tls_err: ?[]const u8 = null;
+            if (self.client.request(.GET, uri, .{ .keep_alive = false, .tls_error = &tls_err })) |req| {
+                var r = req;
+                r.deinit();
+                self.failed.store(true, .seq_cst);
+                return;
+            } else |err| {
+                if (err != self.expected_err or !mem.eql(u8, tls_err orelse "", self.expected_detail)) {
+                    self.failed.store(true, .seq_cst);
+                }
+            }
+        }
+    };
+
+    var workers: [per_server * 2]Worker = undefined;
+    var threads: [per_server * 2]std.Thread = undefined;
+    for (0..per_server) |i| {
+        workers[i * 2] = .{
+            .client = &client,
+            .port = truncated_server.port(),
+            .expected_err = error.TlsConnectionTruncated,
+            .expected_detail = "TlsConnectionTruncated",
+        };
+        workers[i * 2 + 1] = .{
+            .client = &client,
+            .port = alert_server.port(),
+            .expected_err = error.TlsInitializationFailed,
+            .expected_detail = "TlsAlertHandshakeFailure",
+        };
+    }
+    for (0..workers.len) |i| {
+        threads[i] = try std.Thread.spawn(.{}, Worker.run, .{&workers[i]});
+    }
+    for (threads) |thread| thread.join();
+    for (&workers) |*worker| {
+        try testing.expect(!worker.failed.load(.seq_cst));
+    }
+}
+
+test "ConnectionPool evicts idle connections past idle_ttl_ns and drainIdle empties free list" {
+    try test_tier.requireSlow();
+    const io = testing.io;
+    const Server = struct {
+        io_backend: std.Io.Threaded = .init_single_threaded,
+        server: Io.net.Server = undefined,
+        accepts: std.atomic.Value(usize) = .init(0),
+        stop: std.atomic.Value(bool) = .init(false),
+        thread: ?std.Thread = null,
+
+        fn start(self: *@This()) !void {
+            const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
+            self.server = try addr.listen(self.io_backend.io(), .{ .reuse_address = true });
+            self.thread = try std.Thread.spawn(.{}, run, .{self});
+        }
+
+        fn run(self: *@This()) void {
+            const sio = self.io_backend.io();
+            while (!self.stop.load(.seq_cst)) {
+                const conn = self.server.accept(sio) catch return;
+                defer conn.close(sio);
+                if (self.stop.load(.seq_cst)) return;
+                _ = self.accepts.fetchAdd(1, .seq_cst);
+                var rbuf: [1024]u8 = undefined;
+                var reader = conn.reader(sio, &rbuf);
+                while (!self.stop.load(.seq_cst)) {
+                    var tail: [4]u8 = .{ 0, 0, 0, 0 };
+                    while (!mem.eql(u8, &tail, "\r\n\r\n")) {
+                        mem.copyForwards(u8, tail[0..3], tail[1..4]);
+                        tail[3] = reader.interface.takeByte() catch break;
+                    }
+                    if (!mem.eql(u8, &tail, "\r\n\r\n")) break;
+                    var wbuf: [256]u8 = undefined;
+                    var writer = conn.writer(sio, &wbuf);
+                    writer.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok") catch break;
+                    writer.interface.flush() catch break;
+                }
+            }
+        }
+
+        fn deinit(self: *@This()) void {
+            const sio = self.io_backend.io();
+            self.stop.store(true, .seq_cst);
+            if (self.server.socket.address.connect(sio, .{ .mode = .stream })) |wake| wake.close(sio) else |_| {}
+            if (self.thread) |thread| thread.join();
+            self.server.deinit(sio);
+        }
+    };
+
+    var server: Server = .{};
+    try server.start();
+    defer server.deinit();
+
+    var url_buf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/ping", .{server.server.socket.address.getPort()});
+    const uri = try Uri.parse(url);
+
+    var client: Client = .{
+        .allocator = testing.allocator,
+        .io = io,
+        .proxy_environment = .{},
+        .connection_pool = .{ .idle_ttl_ns = 30 * std.time.ns_per_ms },
+    };
+    defer client.deinit();
+
+    // First request opens socket #1 and pools it.
+    {
+        var req = try client.request(.GET, uri, .{ .keep_alive = true });
+        defer req.deinit();
+        try testing.expect(!req.connection.?.reused);
+        try req.sendBodiless();
+        var resp = try req.receiveHead(&.{});
+        var tbuf: [64]u8 = undefined;
+        const body = try resp.reader(&tbuf).allocRemaining(testing.allocator, .limited(64));
+        defer testing.allocator.free(body);
+        try testing.expectEqualStrings("ok", body);
+    }
+    try testing.expectEqual(@as(usize, 1), server.accepts.load(.seq_cst));
+    try testing.expectEqual(@as(usize, 1), client.connection_pool.idleCount(io));
+
+    // Immediate second request reuses socket #1.
+    {
+        var req = try client.request(.GET, uri, .{ .keep_alive = true });
+        defer req.deinit();
+        try testing.expect(req.connection.?.reused);
+        try req.sendBodiless();
+        var resp = try req.receiveHead(&.{});
+        var tbuf: [64]u8 = undefined;
+        const body = try resp.reader(&tbuf).allocRemaining(testing.allocator, .limited(64));
+        defer testing.allocator.free(body);
+        try testing.expectEqualStrings("ok", body);
+    }
+    try testing.expectEqual(@as(usize, 1), server.accepts.load(.seq_cst));
+
+    // Expire the idle entry deterministically via idle_ttl_ns = 0: third request evicts socket #1 and opens socket #2.
+    client.connection_pool.idle_ttl_ns = 0;
+    {
+        var req = try client.request(.GET, uri, .{ .keep_alive = true });
+        defer req.deinit();
+        try testing.expect(!req.connection.?.reused);
+        try req.sendBodiless();
+        var resp = try req.receiveHead(&.{});
+        var tbuf: [64]u8 = undefined;
+        const body = try resp.reader(&tbuf).allocRemaining(testing.allocator, .limited(64));
+        defer testing.allocator.free(body);
+        try testing.expectEqualStrings("ok", body);
+    }
+    try testing.expectEqual(@as(usize, 2), server.accepts.load(.seq_cst));
+    try testing.expectEqual(@as(usize, 1), client.connection_pool.idleCount(io));
+
+    client.connection_pool.drainIdle(io);
+    try testing.expectEqual(@as(usize, 0), client.connection_pool.idleCount(io));
 }
