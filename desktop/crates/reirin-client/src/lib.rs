@@ -139,14 +139,16 @@ pub struct Client {
     inner: Arc<Inner>,
 }
 struct Inner {
-    tx: mpsc::Sender<connection::Command>,
+    tx: mpsc::Sender<connection::LoopInput>,
     ids: Arc<AtomicU64>,
     delivery: Arc<delivery::DeliveryState>,
 }
 impl Drop for Inner {
     fn drop(&mut self) {
         self.delivery.close();
-        let _ = self.tx.send(connection::Command::Stop);
+        let _ = self
+            .tx
+            .send(connection::LoopInput::Command(connection::Command::Stop));
     }
 }
 impl Client {
@@ -161,14 +163,37 @@ impl Client {
         options: ClientOptions,
         callback: impl Fn(ClientDelivery) + Send + Sync + 'static,
     ) -> Result<Self> {
+        Self::connect_inner(
+            options,
+            callback,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn connect_with_loop_counter(
+        options: ClientOptions,
+        loop_counter: Arc<AtomicU64>,
+        callback: impl Fn(ClientDelivery) + Send + Sync + 'static,
+    ) -> Result<Self> {
+        Self::connect_inner(options, callback, Some(loop_counter))
+    }
+
+    fn connect_inner(
+        options: ClientOptions,
+        callback: impl Fn(ClientDelivery) + Send + Sync + 'static,
+        #[cfg(test)] loop_counter: Option<Arc<AtomicU64>>,
+    ) -> Result<Self> {
         let endpoint = match options.endpoint.clone() {
             Some(e) => e,
             None => Endpoint::discover()?,
         };
         let (tx, rx) = mpsc::channel();
+        let worker_tx = tx.clone();
         let ids = Arc::new(AtomicU64::new(1));
         let worker_ids = ids.clone();
-        let delivery = delivery::DeliveryState::new();
+        let delivery = delivery::DeliveryState::with_wake(tx.clone());
         let worker_delivery = Arc::clone(&delivery);
         std::thread::Builder::new()
             .name("reirin-connection".into())
@@ -176,10 +201,13 @@ impl Client {
                 connection::run(
                     options,
                     endpoint,
+                    worker_tx,
                     rx,
                     worker_ids,
                     worker_delivery,
                     Arc::new(callback),
+                    #[cfg(test)]
+                    loop_counter,
                 );
             })?;
         Ok(Self {
@@ -193,12 +221,14 @@ impl Client {
         let id = self.inner.ids.fetch_add(1, Ordering::Relaxed);
         self.inner
             .tx
-            .send(connection::Command::Request {
-                id,
-                method: method.into(),
-                params,
-                reply: None,
-            })
+            .send(connection::LoopInput::Command(
+                connection::Command::Request {
+                    id,
+                    method: method.into(),
+                    params,
+                    reply: None,
+                },
+            ))
             .map_err(|_| Error::Disconnected)?;
         Ok(id)
     }
@@ -218,17 +248,21 @@ impl Client {
         let (tx, rx) = mpsc::sync_channel(1);
         self.inner
             .tx
-            .send(connection::Command::Request {
-                id,
-                method: method.into(),
-                params,
-                reply: Some(tx),
-            })
+            .send(connection::LoopInput::Command(
+                connection::Command::Request {
+                    id,
+                    method: method.into(),
+                    params,
+                    reply: Some(tx),
+                },
+            ))
             .map_err(|_| Error::Disconnected)?;
         match rx.recv_timeout(timeout) {
             Ok(result) => result,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                let _ = self.inner.tx.send(connection::Command::Forget(id));
+                let _ = self.inner.tx.send(connection::LoopInput::Command(
+                    connection::Command::Forget(id),
+                ));
                 Err(Error::Timeout)
             }
             Err(_) => Err(Error::Disconnected),
@@ -237,25 +271,33 @@ impl Client {
     pub fn attach(&self, session_id: impl Into<String>) -> Result<()> {
         self.inner
             .tx
-            .send(connection::Command::Attach(session_id.into()))
+            .send(connection::LoopInput::Command(connection::Command::Attach(
+                session_id.into(),
+            )))
             .map_err(|_| Error::Disconnected)
     }
     pub fn detach(&self, session_id: impl Into<String>) -> Result<()> {
         self.inner
             .tx
-            .send(connection::Command::Detach(session_id.into()))
+            .send(connection::LoopInput::Command(connection::Command::Detach(
+                session_id.into(),
+            )))
             .map_err(|_| Error::Disconnected)
     }
     pub fn reconnect(&self) -> Result<()> {
         self.inner
             .tx
-            .send(connection::Command::Reconnect)
+            .send(connection::LoopInput::Command(
+                connection::Command::Reconnect,
+            ))
             .map_err(|_| Error::Disconnected)
     }
     pub fn respond(&self, id: Value, result: std::result::Result<Value, RpcError>) -> Result<()> {
         self.inner
             .tx
-            .send(connection::Command::Respond { id, result })
+            .send(connection::LoopInput::Command(
+                connection::Command::Respond { id, result },
+            ))
             .map_err(|_| Error::Disconnected)
     }
 }
