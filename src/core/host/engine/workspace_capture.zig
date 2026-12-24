@@ -35,6 +35,8 @@ pub const Turn = struct {
 pub const Service = struct {
     mutex: std.Io.Mutex = .init,
     thread: ?std.Thread = null,
+    cache_mutex: std.Io.Mutex = .init,
+    cache: checkpoints.ScanCache = .{},
 
     /// Scans are durable finalization, not root work: root cancellation never
     /// abandons their borrowed writer. Always join, including failed setup.
@@ -42,6 +44,28 @@ pub const Service = struct {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         self.waitLocked();
+    }
+
+    pub fn deinit(self: *Service, alloc: Allocator) void {
+        self.wait();
+        self.cache_mutex.lockUncancelable(io_mod.getIo());
+        defer self.cache_mutex.unlock(io_mod.getIo());
+        self.cache.deinit(alloc);
+    }
+
+    fn takeCache(self: *Service) checkpoints.ScanCache {
+        self.cache_mutex.lockUncancelable(io_mod.getIo());
+        defer self.cache_mutex.unlock(io_mod.getIo());
+        const taken = self.cache;
+        self.cache = .{};
+        return taken;
+    }
+
+    fn putCache(self: *Service, alloc: Allocator, cache: checkpoints.ScanCache) void {
+        self.cache_mutex.lockUncancelable(io_mod.getIo());
+        defer self.cache_mutex.unlock(io_mod.getIo());
+        self.cache.deinit(alloc);
+        self.cache = cache;
     }
 
     fn waitLocked(self: *Service) void {
@@ -265,7 +289,9 @@ fn capture(state: *server.ServerState, home: []const u8, workspace: []const u8, 
     var lease = try storage.acquire_checkpoint();
     defer lease.release();
     try storage.require_no_pending_recovery();
-    return checkpoints.capture(state.alloc, workspace, storage.storage_root, authority.policy(workspace));
+    var cache = state.workspace_capture.takeCache();
+    defer state.workspace_capture.putCache(state.alloc, cache);
+    return checkpoints.capture_cached(state.alloc, workspace, storage.storage_root, authority.policy(workspace), &cache, null);
 }
 
 pub fn reportFailure(state: *server.ServerState, boundary: []const u8, err: anyerror) void {
