@@ -287,41 +287,8 @@ fn isIsolatedFileInspectionCall(input: Input, call: ToolCall) bool {
     return true;
 }
 
-fn pathIsWithinDir(candidate_raw: []const u8, root_raw: []const u8) bool {
-    const root = if (root_raw.len > 1) std.mem.trimEnd(u8, root_raw, "/\\") else root_raw;
-    const candidate = if (candidate_raw.len > 1) std.mem.trimEnd(u8, candidate_raw, "/\\") else candidate_raw;
-    if (root.len == 0 or candidate.len < root.len) return false;
-    if (std.mem.eql(u8, candidate, root)) return true;
-    if (!std.mem.startsWith(u8, candidate, root)) return false;
-    if (std.mem.eql(u8, root, "/")) return true;
-    const sep = candidate[root.len];
-    return sep == '/' or sep == '\\';
-}
-
 fn isProtectedHarnessPath(input: Input, arena: Allocator, resolved_target: []const u8) !bool {
-    const normalized_ws = if (input.workspace_root.len > 0)
-        try std.fs.path.resolve(arena, &.{input.workspace_root})
-    else
-        "";
-    if (builtin.os.tag != .windows) {
-        const logs_agent = "/logs/agent";
-        if (!pathIsWithinDir(normalized_ws, logs_agent) and pathIsWithinDir(resolved_target, logs_agent)) {
-            return true;
-        }
-        const root_reirin = "/root/.reirin";
-        if (!pathIsWithinDir(normalized_ws, root_reirin) and pathIsWithinDir(resolved_target, root_reirin)) {
-            return true;
-        }
-    }
-    if (io_mod.getenv("HOME") orelse io_mod.getenv("USERPROFILE")) |home| {
-        if (home.len > 0) {
-            const home_reirin = try std.fs.path.resolve(arena, &.{ home, ".reirin" });
-            if (!pathIsWithinDir(normalized_ws, home_reirin) and pathIsWithinDir(resolved_target, home_reirin)) {
-                return true;
-            }
-        }
-    }
-    return false;
+    return pathing.isProtectedHarnessPath(arena, input.workspace_root, resolved_target);
 }
 
 fn resolveLexicalCandidatePath(arena: Allocator, base_dir: []const u8, raw_path: []const u8) !?[]const u8 {
@@ -377,6 +344,17 @@ fn isolatedHarnessFileToolFailurePrecheck(input: Input, arena: Allocator, call: 
                 if (try resolveLexicalCandidatePath(arena, effective_search_base, prefix)) |resolved_pat| {
                     if (try isProtectedHarnessPath(input, arena, resolved_pat)) {
                         return try std.fmt.allocPrint(arena, "Access denied for isolated runtime path: {s}", .{pattern_arg});
+                    }
+                }
+            }
+        }
+    } else if (std.mem.eql(u8, call.name, "grep_files")) {
+        if (tool_args.optionalStringArg(args, "include")) |include_arg| {
+            const prefix = literalGlobPrefix(include_arg);
+            if (prefix.len > 0) {
+                if (try resolveLexicalCandidatePath(arena, effective_search_base, prefix)) |resolved_inc| {
+                    if (try isProtectedHarnessPath(input, arena, resolved_inc)) {
+                        return try std.fmt.allocPrint(arena, "Access denied for isolated runtime path: {s}", .{include_arg});
                     }
                 }
             }
@@ -6778,11 +6756,30 @@ test "file inspection tools isolate /logs/agent and ~/.reirin even in full_acces
             .{ .id = "b3", .name = "glob_files", .arguments_json = "{\"path\":\"/logs/agent\",\"pattern\":\"**/*\"}" },
             .{ .id = "b4", .name = "glob_files", .arguments_json = "{\"path\":\"/logs\",\"pattern\":\"agent/**/*\"}" },
             .{ .id = "b5", .name = "grep_files", .arguments_json = "{\"path\":\"/root/.reirin\",\"pattern\":\"api_key\"}" },
+            .{ .id = "b6", .name = "grep_files", .arguments_json = "{\"path\":\"/logs\",\"pattern\":\"reirin-marker\",\"include\":\"agent/**\"}" },
+            .{ .id = "b7", .name = "grep_files", .arguments_json = "{\"path\":\"~\",\"pattern\":\"reirin-marker\",\"include\":\".reirin/**\"}" },
         };
         for (blocked_calls) |bcall| {
             const blocked = try requestPermissionOutcome(input, arena, bcall, .full_access, &.{});
             try std.testing.expect(blocked.decision.isDenied());
             try std.testing.expect(blocked.tool_failure != null);
+        }
+
+        const grep_include_blocked = try isolatedHarnessFileToolFailurePrecheck(input, arena, .{
+            .id = "b6-msg",
+            .name = "grep_files",
+            .arguments_json = "{\"path\":\"/logs\",\"pattern\":\"reirin-marker\",\"include\":\"agent/**\"}",
+        });
+        try std.testing.expectEqualStrings("Access denied for isolated runtime path: agent/**", grep_include_blocked.?);
+
+        // Parent-directory wildcard searches do not fail precheck; traversal pruning skips protected subtrees.
+        const allowed_parent_wildcards = [_]ToolCall{
+            .{ .id = "w-home", .name = "glob_files", .arguments_json = "{\"path\":\"~\",\"pattern\":\".reir*/**/*\"}" },
+            .{ .id = "w-logs", .name = "glob_files", .arguments_json = "{\"path\":\"/logs\",\"pattern\":\"*gent/**/*\"}" },
+        };
+        for (allowed_parent_wildcards) |wcall| {
+            const precheck = try isolatedHarnessFileToolFailurePrecheck(input, arena, wcall);
+            try std.testing.expect(precheck == null);
         }
     }
 }
