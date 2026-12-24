@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { readReply } from '../../shared/read-reply.mjs'
 
 export default function Page() {
@@ -8,10 +8,13 @@ export default function Page() {
   const [status, setStatus] = useState('')
   const [busy, setBusy] = useState(false)
   const [ready, setReady] = useState(false)
+  const busyRef = useRef(false)
   useEffect(() => setReady(true), [])
 
   async function send(event) {
     event.preventDefault()
+    if (busyRef.current) return
+    busyRef.current = true
     const prompt = new FormData(event.currentTarget).get('prompt')
     setBusy(true)
     setReply('')
@@ -27,6 +30,7 @@ export default function Page() {
     } catch (error) {
       setStatus(error.message)
     } finally {
+      busyRef.current = false
       setBusy(false)
     }
   }
@@ -34,13 +38,13 @@ export default function Page() {
   return <main>
     <h1>Next.js agent</h1>
     <p>A native libreirin agent in an App Router route. Each request starts a new conversation.</p>
-    <form onSubmit={send}>
+    <form onSubmit={send} aria-busy={busy ? 'true' : undefined}>
       <label htmlFor="prompt">Prompt</label><br />
       <textarea id="prompt" name="prompt" rows={3} cols={30} required maxLength={2000} defaultValue="Explain server components in two sentences." /><br />
-      <button disabled={!ready || busy}>Send</button>
+      <button disabled={!ready} aria-disabled={busy ? 'true' : undefined}>Send</button>
     </form>
     <p role="status">{status}</p>
     <label htmlFor="reply">Reply</label><br />
-    <textarea id="reply" rows={12} cols={30} readOnly value={reply} />
+    <textarea id="reply" rows={12} cols={30} readOnly value={reply} aria-busy={busy ? 'true' : undefined} />
   </main>
 }

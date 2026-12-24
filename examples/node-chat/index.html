@@ -22,9 +22,14 @@
   const button = document.querySelector('button')
   const reply = document.querySelector('#reply')
   const status = document.querySelector('#status')
+  let busy = false
   form.addEventListener('submit', async (event) => {
     event.preventDefault()
-    button.disabled = true
+    if (busy) return
+    busy = true
+    button.setAttribute('aria-disabled', 'true')
+    form.setAttribute('aria-busy', 'true')
+    reply.setAttribute('aria-busy', 'true')
     reply.value = ''
     status.textContent = 'Replying…'
     try {
@@ -38,7 +43,10 @@
     } catch (error) {
       status.textContent = error.message
     } finally {
-      button.disabled = false
+      busy = false
+      button.removeAttribute('aria-disabled')
+      form.removeAttribute('aria-busy')
+      reply.removeAttribute('aria-busy')
     }
   })
   button.disabled = false
