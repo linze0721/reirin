@@ -382,6 +382,7 @@ fn waitForBoundedDeadline(deadline: std.Io.Clock.Timestamp) anyerror!void {
 const GatewayCancelWatcher = struct {
     fn run(
         done: *std.atomic.Value(bool),
+        triggered: *std.atomic.Value(bool),
         cancel_flag: *std.atomic.Value(bool),
         deadline: ?std.Io.Clock.Timestamp,
         idle: ?*StreamIdleWatch,
@@ -391,24 +392,28 @@ const GatewayCancelWatcher = struct {
             // Cancellation is checked first so it always wins over a
             // simultaneous deadline or idle expiry.
             if (cancel_flag.load(.seq_cst)) {
+                triggered.store(true, .seq_cst);
                 stream.shutdown(io_mod.getIo(), .both) catch {};
                 return;
             }
             if (deadline) |limit| {
                 const now = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
                 if (!std.Io.Clock.Timestamp.compare(now, .lt, limit)) {
+                    triggered.store(true, .seq_cst);
                     stream.shutdown(io_mod.getIo(), .both) catch {};
                     return;
                 }
             }
             if (idle) |watch| if (watch.expired(awakeMillis())) {
                 watch.stalled.store(true, .seq_cst);
+                triggered.store(true, .seq_cst);
                 stream.shutdown(io_mod.getIo(), .both) catch {};
                 return;
             };
             io_mod.sleep(10 * std.time.ns_per_ms) catch |err| {
                 telemetry.log(.err, "stream", .{}, "cancel watcher sleep failed err={s}", .{@errorName(err)});
                 cancel_flag.store(true, .seq_cst);
+                triggered.store(true, .seq_cst);
                 stream.shutdown(io_mod.getIo(), .both) catch {};
                 return;
             };
@@ -438,8 +443,12 @@ pub const PostOperation = struct {
     uri: std.Uri,
     authorization: ?[]const u8,
     extra_headers: []const std.http.Header = &.{},
+    keep_alive: bool = true,
+    reuse_connection: bool = true,
+    last_tls_error: ?[]const u8 = null,
 
     pub fn run(self: *PostOperation) !OpenedPost {
+        self.last_tls_error = null;
         var headers: http_proxy.Client.Request.Headers = .{
             .content_type = .{ .override = "application/json" },
             .accept_encoding = .omit,
@@ -449,8 +458,10 @@ pub const PostOperation = struct {
         return .{ .request = try self.client.request(.POST, self.uri, .{
             .headers = headers,
             .extra_headers = self.extra_headers,
-            .keep_alive = false,
+            .keep_alive = self.keep_alive,
+            .reuse_connection = self.reuse_connection,
             .redirect_behavior = .unhandled,
+            .tls_error = &self.last_tls_error,
         }) };
     }
 };
@@ -468,18 +479,24 @@ pub fn openBoundedPost(
 /// deadline, or when an optional `idle` watch expires.
 pub const CancelWatch = struct {
     done: std.atomic.Value(bool) = .init(false),
+    triggered: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
     idle: ?*StreamIdleWatch = null,
 
     pub fn start(self: *CancelWatch, cancel: *std.atomic.Value(bool), deadline: ?std.Io.Clock.Timestamp, connection: std.Io.net.Stream) !void {
         self.done.store(false, .seq_cst);
-        self.thread = try io_mod.spawnThread(.{}, GatewayCancelWatcher.run, .{ &self.done, cancel, deadline, self.idle, connection });
+        self.triggered.store(false, .seq_cst);
+        self.thread = try io_mod.spawnThread(.{}, GatewayCancelWatcher.run, .{ &self.done, &self.triggered, cancel, deadline, self.idle, connection });
     }
 
     pub fn stop(self: *CancelWatch) void {
         self.done.store(true, .seq_cst);
         if (self.thread) |thread| thread.join();
         self.thread = null;
+    }
+
+    pub fn didTrigger(self: *const CancelWatch) bool {
+        return self.triggered.load(.seq_cst);
     }
 };
 

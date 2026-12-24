@@ -577,6 +577,7 @@ fn writeStderrFast(text: []const u8) !void {
 }
 
 fn exitFast(code: u8) noreturn {
+    builtin_providers.shutdown();
     telemetry.shutdown();
     if (comptime builtin.link_libc and builtin.os.tag != .windows and builtin.os.tag != .wasi) {
         std.c._exit(@intCast(code));

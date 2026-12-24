@@ -13,6 +13,10 @@ pub const native = provider_set.Set{
     .search_provider = @import("../providers/configured_search.zig").provider,
 };
 
+pub fn shutdown() void {
+    @import("../providers/configured_http.zig").resetSharedTransport();
+}
+
 fn configured_bundle(definition: *const configured_provider.Definition) provider_set.Bundle {
     return switch (definition.protocol) {
         .@"openai-chat-completions" => chat_completions.bundle(definition),
