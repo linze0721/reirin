@@ -18,6 +18,8 @@ reirin is a model-agnostic coding agent written in Zig 0.16 on the standard libr
 
 ## 评测结果 / Benchmark
 
+### DeepSWE v1.1
+
 在 [DeepSWE](https://deepswe.datacurve.ai/) v1.1（113 项跨 Go、Python、TypeScript、JavaScript、Rust 的长周期开源工程任务）上，同一模型 [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) 使用 `reirin`（`high`，113/113 任务，0 报错）与官方模型卡公布的 `Claude Code` 基准对比如下：
 
 On [DeepSWE](https://deepswe.datacurve.ai/) v1.1 (113 long-horizon software engineering tasks across Go, Python, TypeScript, JavaScript, and Rust), the same [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) model evaluated with `reirin` (`high`, 113/113 tasks, 0 errors) versus the official `Claude Code` results reported in the model card:
@@ -35,6 +37,13 @@ On [DeepSWE](https://deepswe.datacurve.ai/) v1.1 (113 long-horizon software engi
 
 *注：官方 `DeepSeek-V4.1-Flash-1214` 的 DeepSWE v1.1 通过率与端到端耗时取自官方模型卡 Pareto 图（未公布单题 token 统计）；`reirin` 数据为同一 113 题集的评测结果。*\
 *Note: Official `DeepSeek-V4.1-Flash-1214` DeepSWE v1.1 pass rate and E2E wall-clock time are read from the official model card Pareto chart (per-task token counts are not published there); `reirin` figures are evaluated on the same 113-task corpus.*
+
+### FrontierHarness Eval v1.1
+
+![FrontierHarness Eval v1.1 (DeepSeek-V4.1-Flash-1214): Pass Rate vs. Cost](benchmarks/results/frontier-harness-v1.1-deepseek-v4.1-flash-1214-pareto.png)
+
+- **通过率 / Pass rate**：`reirin` 达到 **80.6%（50/62）**（TB2.1 **42/45 = 93.3%**，TB4 **8/17 = 47.1%**），高于榜单并列第 1 的 `Oh My Pi` 与 `KimiCode`（均为 **72.6%，45/62**，高出 **+8.1 个百分点**）。
+- **成本与缓存 / Cost & cache**：全部 23 个 harness 均按实测 token 统一套 MiniMax Peak 美元挂牌价（\$0.30 / \$0.006 / \$1.20 per 1M tokens；Off-peak 为 0.5x）折算，`reirin` 单题均价 **\$0.142**（单次通过成本 **\$0.176**，Off-peak 为 **\$0.071/题**），KV 缓存命中率 **97.7%**，位于帕累托前沿顶端。
 
 ## 快速上手 / Quick Start
 
